@@ -12,13 +12,13 @@ def entries() -> tuple[ConfigEntry, ...]:
             type=ConfigEntryType.INTEGER,
             default_value=32,
             range=(1, 4096),
-            category="advanced",
+            advanced=True,
         ),
         ConfigEntry(
             key="max_websocket_connections",
             type=ConfigEntryType.INTEGER,
             default_value=128,
             range=(2, 16384),
-            category="advanced",
+            advanced=True,
         ),
     )

@@ -45,6 +45,9 @@ device bindings are not migrated automatically.
 
 ### Provider settings
 
+These limits are not requested during setup. To change them later, open the Mashin Stream
+provider's options and enable advanced settings.
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `max_registered_devices` | 32 | Provider-wide device registration limit. |

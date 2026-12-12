@@ -1,9 +1,11 @@
 """Strict JSON and capability negotiation tests."""
 
+import asyncio
 import json
 import unittest
 from dataclasses import asdict, fields
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -25,7 +27,18 @@ from music_assistant.providers.mashin_stream.models import (
     decode_message,
     parse_model,
 )
+from music_assistant.providers.mashin_stream.setup_flow import run_setup
 from music_assistant.providers.mashin_stream.wire import ProtocolViolation
+
+
+def test_setup_does_not_ask_for_provider_options() -> None:
+    """Setup completes without a form or new setup data."""
+    session = Mock(finish=AsyncMock(), form=AsyncMock())
+
+    asyncio.run(run_setup(session))
+
+    session.form.assert_not_awaited()
+    session.finish.assert_awaited_once_with({})
 
 
 class TestModels(unittest.TestCase):
@@ -90,9 +103,9 @@ class TestModels(unittest.TestCase):
 
     def test_provider_settings_do_not_duplicate_client_profile_or_core_logging(self) -> None:
         """The client chooses quality; the core owns the standard logging entry."""
-        assert [entry.key for entry in entries()] == [
-            "max_registered_devices",
-            "max_websocket_connections",
+        assert [(entry.key, entry.advanced) for entry in entries()] == [
+            ("max_registered_devices", True),
+            ("max_websocket_connections", True),
         ]
 
     def test_hello_requires_client_audio_profile(self) -> None:
