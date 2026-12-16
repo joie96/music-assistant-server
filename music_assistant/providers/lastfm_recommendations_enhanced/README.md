@@ -190,21 +190,21 @@ excluded matches are skipped in favor of the next candidate. Resolution stops at
 the result limit or when the pool runs out, not after a fixed number of misses.
 Rate limits and temporary source errors are handled separately from ordinary misses.
 
-**Seasonal playlists (`global_seasonal_playlists`):** Up to 12 playlists: six
-dynamic mixes of up to 50 playable tracks and one native provider playlist per
-tag. The server's local date selects the theme at refresh time. New Year
+**Seasonal playlists (`global_seasonal_playlists`):** Up to 12 playlists, with
+curated tag mixes of up to 50 playable tracks each shown before native provider
+playlists. The server's local date selects the theme at refresh time. New Year
 (December 27 to January 3) takes precedence over Christmas (December 1 to
 January 6); Halloween (October 15 to 31) takes precedence over autumn. Otherwise
-the seed is `spring` (March to May), `summer` (June to August), `autumn`
-(September to November), or `winter` (January to February). A single seed adds
-its top five distinct tags from `tag.getSimilar`. Christmas uses `weihnachten`
-and `christmas` and adds up to two distinct related tags per seed. The provider
-does not paginate these requests. Each mix uses `tag.getTopTracks` and resolves
-tracks through MA. The first playlist search hit for each tag is kept if available
-and not already present. Empty mixes and unavailable or duplicate hits can leave
-the row shorter. Generated mixes use title-cased tag names and star artwork with
-a stable, contrasting color pair for each tag;
-native playlists keep their source identity and artwork.
+the themes are spring (March to May), summer (June to August), autumn (September
+to November), and winter (January to February). Each theme has a fixed tag list
+and each mix uses `tag.getTopTracks` to resolve tracks through MA. One bounded
+playlist search per tag supplies native playlists. Results are taken in turns
+from each tag's ranked list, skipping unavailable or duplicate hits, until the
+folder reaches 12 items or runs out of matches. Generated mixes use title-cased
+tag names and seasonal artwork.
+Their covers cycle through 20 contrasting color pairs in folder order, using
+every pair once before repeating any. Native playlists keep their source identity
+and artwork.
 
 | Folder ID | Title | Contents | Selection logic |
 | --- | --- | --- | --- |
@@ -213,7 +213,7 @@ native playlists keep their source identity and artwork.
 | `user_top_artists_monthly` | Your Most-Played Artists | Up to 50 artists ranked over the last 30 days. | Only MA's `statistics/top_items`, with `media_type=artist` and `period=month`. Keep the play-count ranking and remove unavailable or duplicate identities. No favorite bonuses or Last.fm data. |
 | `user_top_tracks_monthly` | Your Most-Played Tracks | Up to 50 tracks ranked over the last 30 days. | Only MA's `statistics/top_items`, with `media_type=track` and `period=month`. Keep the play-count ranking and remove unavailable or duplicate identities. No favorite bonuses or Last.fm data. |
 | `user_artist_recommendations` | Artist Recommendations | Up to 25 relevant artists you have listened to less. | Up to 10 MA artist seeds, including favorites, each with up to 50 Last.fm matches from `artist.getSimilar`, ranked by Last.fm similarity weighting. Form a random selection pool from distinct candidates and resolve artists through MA sources. |
-| `user_artist_playlists_monthly` | Your Artist Playlists | Up to 10 dynamic artist playlists with up to 50 tracks each, such as Featuring Radiohead. | Up to 10 MA artist seeds, including favorites, determine the playlists. Each seed has up to 50 similar artists from `artist.getSimilar`. The seed receives a score of 1 and similar artists use their match scores to determine track quotas. For each artist needed, fetch up to 50 tracks from `artist.getTopTracks`, shuffle the top `min(3 * track quota, 25)`, and resolve tracks through MA sources up to the quota. Stop at 50 tracks and shuffle the playlist. |
+| `user_artist_playlists_monthly` | Your Artist Playlists | Up to 18 dynamic artist playlists with up to 50 tracks each, such as Featuring Radiohead. | Up to 18 MA artist seeds, including favorites, determine the playlists. Each seed has up to 50 similar artists from `artist.getSimilar`. The seed receives a score of 1 and similar artists use their match scores to determine track quotas. For each artist needed, fetch up to 50 tracks from `artist.getTopTracks`, shuffle the top `min(3 * track quota, 25)`, and resolve tracks through MA sources up to the quota. Stop at 50 tracks and shuffle the playlist. |
 | `user_album_recommendations` | Album Recommendations | Up to 35 albums that match your taste. | Up to 10 MA artist seeds, including favorites, each with up to 50 similar artists from Last.fm. Process artists by combined seed and match score. For each artist, randomly select from their top `min(3 * album quota, 10)` albums and resolve them through MA sources up to the quota. |
 | `user_top_albums_monthly` | Your Most-Played Albums | Up to 50 albums ranked over the last 30 days. | Only MA's `statistics/top_items`, with `media_type=album` and `period=month`, based on MA's mapping of played tracks to albums. Keep the play-count ranking. No album favorite bonuses or Last.fm data. |
 | `user_rediscovery_tracks` | Not Played in a While | Up to 50 previously often-played tracks outside your current rotation. | Only MA's `statistics/top_items`, with no MA favorite bonus or Last.fm data. Take up to 500 MA all-time top tracks and exclude up to 500 MA monthly top tracks by URI. Randomly select up to 50 from the top 150 remaining available historical track identities. The row is empty when there are 500 MA monthly results. |
@@ -227,7 +227,7 @@ native playlists keep their source identity and artwork.
 | `global_genre_playlists` | Discover Genre Playlists | Up to 30 playlists for global discovery genres and subgenres, with up to 50 tracks each. | Select distinct, filtered global Last.fm tags from `chart.getTopTags`. Use one `tag.getTopTracks` request per tag to build a random pool of up to 150 track candidates. Shuffle distinct candidates and resolve up to 50 tracks through MA sources, replacing missing matches with more candidates. No per-artist track cap, personal MA seeds, MA history, favorite bonuses, or current-rotation exclusions. |
 | `global_genre_albums_{genre_key}` | {Genre}: Discover Albums | Up to 3 rows for global discovery genres, with up to 35 albums each. | Select up to 3 distinct, filtered global Last.fm genres in `chart.getTopTags` rank order. Build a random pool of up to 105 Last.fm albums per genre from `tag.getTopAlbums`. No personal MA seeds, MA history, favorite bonuses, or current-rotation exclusions. |
 | `global_genre_artists_{genre_key}` | {Genre}: Discover Artists | Up to 3 rows for global discovery genres, with up to 25 artists each. | Select up to 3 distinct, filtered global Last.fm genres in `chart.getTopTags` rank order. Build a random pool of up to 75 Last.fm artists per genre from `tag.getTopArtists`. No personal MA seeds, MA history, favorite bonuses, or current-rotation exclusions. |
-| `global_artist_radio_playlists` | Artist Radios | Up to 15 playlists featuring multiple artists, with up to 50 tracks each, such as Featuring Radiohead. | Up to 15 top-ranked Last.fm artists from `chart.getTopArtists` determine the playlists. Each seed has up to 50 similar artists from `artist.getSimilar`. The seed receives a score of 1 and similar artists use their match scores to determine track quotas. For each artist needed, fetch up to 50 tracks from `artist.getTopTracks`, shuffle the top `min(3 * track quota, 25)`, and resolve tracks through MA sources up to the quota. Stop at 50 tracks and shuffle the playlist. No personal MA seeds, favorite bonuses, or current-rotation exclusions. |
+| `global_artist_radio_playlists` | Artist Radios | Up to 18 playlists featuring multiple artists, with up to 50 tracks each, such as Featuring Radiohead. | Up to 18 top-ranked Last.fm artists from `chart.getTopArtists` determine the playlists. Each seed has up to 50 similar artists from `artist.getSimilar`. The seed receives a score of 1 and similar artists use their match scores to determine track quotas. For each artist needed, fetch up to 50 tracks from `artist.getTopTracks`, shuffle the top `min(3 * track quota, 25)`, and resolve tracks through MA sources up to the quota. Stop at 50 tracks and shuffle the playlist. No personal MA seeds, favorite bonuses, or current-rotation exclusions. |
 | `global_mood_playlists` | Mood Playlists | Up to 10 mood playlists with up to 50 tracks each. | Fixed mood IDs: `relax`, `focus`, `energy`, `melancholy`, `love`, `party`, `happy`, `nostalgic`, `angry`, `epic`. Build a random pool of up to 150 Last.fm tracks per mood from `tag.getTopTracks`. No per-artist track cap, personal MA history, favorite bonuses, genre profiling, audio analysis, or Deezer requests. |
 | `global_decade_playlists` | Decade Playlists | Up to 5 decade playlists with up to 50 tracks each. | Fixed Last.fm tags from `1980s` through `2020s`. Build a random pool of up to 150 tracks per tag from `tag.getTopTracks`. No per-artist track cap, personal MA history, or favorite bonuses. Last.fm tags do not guarantee an exact release year. |
 

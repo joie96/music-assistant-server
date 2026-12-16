@@ -179,12 +179,22 @@ async def test_folder_listing_is_lightweight_and_translatable(
     provider.mass.http_session.get.assert_not_called()
 
 
-async def test_seasonal_folder_combines_six_mixes_with_first_native_hits(
-    provider: LastFMRecommendationsEnhancedProvider, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("tag_count", "mix_count", "hit_count", "has_providers"),
+    [(6, 6, 12, True), (3, 3, 12, True), (3, 2, 12, True), (3, 2, 4, True), (3, 3, 0, False)],
+)
+async def test_seasonal_folder_fills_remaining_slots_with_unique_native_hits(
+    provider: LastFMRecommendationsEnhancedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    tag_count: int,
+    mix_count: int,
+    hit_count: int,
+    has_providers: bool,
 ) -> None:
-    """Keep six native playlist identities out of the virtual playback snapshot."""
+    """Fill up to twelve slots in tag order without staging native playlists as mixes."""
     recipes = [PlaylistSpec("mix-0", "Weihnachten", tag="weihnachten")] + [
-        PlaylistSpec(f"mix-{rank}", f"Tag {rank}", tag=f"tag {rank}") for rank in range(1, 6)
+        PlaylistSpec(f"mix-{rank}", f"Tag {rank}", tag=f"tag {rank}")
+        for rank in range(1, tag_count)
     ]
     native = [
         Playlist(
@@ -197,15 +207,25 @@ async def test_seasonal_folder_combines_six_mixes_with_first_native_hits(
                 )
             },
         )
-        for rank in range(7)
+        for rank in range(hit_count)
     ]
     track = Track(item_id="track", provider="music--1", name="Track", provider_mappings=set())
     collections = Mock(spec=LastFMCollections)
     collections.get_playlist_specs = AsyncMock(return_value=recipes)
-    collections.get_playlist_tracks = AsyncMock(return_value=[track])
-    provider.mass.music.get_unique_providers.return_value = ["music--1"]
+    collections.get_playlist_tracks = AsyncMock(
+        side_effect=[[track]] * mix_count + [MediaNotFoundError] * (tag_count - mix_count)
+    )
+    provider.mass.music.get_unique_providers.return_value = ["music--1"] if has_providers else []
+    unavailable = Playlist(
+        item_id="unavailable", provider="music--1", name="Unavailable", provider_mappings=set()
+    )
     search = AsyncMock(
-        side_effect=[SearchResults(playlists=UniqueList([item, native[-1]])) for item in native[:6]]
+        side_effect=[
+            SearchResults(
+                playlists=UniqueList([unavailable, *native[index::tag_count], *native[:1]])
+            )
+            for index in range(tag_count)
+        ]
     )
     provider.mass.music.search = search
     cover = AsyncMock()
@@ -215,14 +235,43 @@ async def test_seasonal_folder_combines_six_mixes_with_first_native_hits(
     folder = await provider._build_seasonal_folder(collections, snapshot)
 
     assert folder.item_id == SEASONAL_PLAYLIST_FOLDER
-    assert folder.items == [*(playlist for playlist, _tracks in snapshot.values()), *native[:6]]
-    assert list(snapshot) == [recipe.item_id for recipe in recipes]
-    assert search.await_count == cover.await_count == 6
-    assert all(call.kwargs == {"season_seed": "weihnachten"} for call in cover.await_args_list)
+    assert folder.items == [
+        *(playlist for playlist, _tracks in snapshot.values()),
+        *native[: 12 - mix_count],
+    ]
+    assert list(snapshot) == [recipe.item_id for recipe in recipes[:mix_count]]
+    assert search.await_count == (tag_count if has_providers else 0)
+    assert cover.await_count == mix_count
+    assert [entry.kwargs for entry in cover.await_args_list] == [
+        {"season_seed": "weihnachten", "color_index": index} for index in range(mix_count)
+    ]
     assert all(
-        call.kwargs == {"media_types": [MediaType.PLAYLIST], "limit": 1, "providers": ["music--1"]}
+        call.kwargs == {"media_types": [MediaType.PLAYLIST], "limit": 12, "providers": ["music--1"]}
         for call in search.await_args_list
     )
+
+
+async def test_seasonal_cover_draws_one_layout_seed_per_theme_pair(
+    provider: LastFMRecommendationsEnhancedProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Share the random draw between themes but renew it on each cover build."""
+    draw_seed = Mock(side_effect=[101, 202])
+    render = Mock(return_value=b"cover")
+    monkeypatch.setattr(provider_module, "getrandbits", draw_seed)
+    monkeypatch.setattr(provider_module, "build_circle_with_motifs_cover_png", render)
+    playlist = provider._playlist(PlaylistSpec("mix", "Winter Mix"))
+
+    for _ in range(2):
+        await provider._set_playlist_cover(playlist, [], SEASONAL_PLAYLIST_FOLDER)
+
+    assert draw_seed.call_count == 2
+    assert [entry.kwargs["layout_seed"] for entry in render.call_args_list] == [101, 101, 202, 202]
+    assert [entry.kwargs.get("is_dark", False) for entry in render.call_args_list] == [
+        False,
+        True,
+        False,
+        True,
+    ]
 
 
 @pytest.mark.parametrize("locale", ["en_US", "de_DE", "de-DE", "fr_FR"])
@@ -558,9 +607,7 @@ async def test_refresh_info_logs_only_folder_start_and_completed_summary(
     fails: bool,
 ) -> None:
     """Folder completion follows track resolution; failed folders have no success summary."""
-    monkeypatch.setattr(
-        LastFMCollections, "get_seasonal_playlist_specs", AsyncMock(return_value=[])
-    )
+    monkeypatch.setattr(LastFMCollections, "get_seasonal_playlist_specs", Mock(return_value=[]))
     provider.mass.webserver.auth.get_user = AsyncMock(
         return_value=Mock(user_id="DEBUG", enabled=True)
     )
@@ -632,9 +679,7 @@ async def test_refresh_changes_random_selection_but_opening_keeps_the_generation
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Only a completed refresh replaces a random selection; reads never generate candidates."""
-    monkeypatch.setattr(
-        LastFMCollections, "get_seasonal_playlist_specs", AsyncMock(return_value=[])
-    )
+    monkeypatch.setattr(LastFMCollections, "get_seasonal_playlist_specs", Mock(return_value=[]))
     provider.mass.webserver.auth.get_user = AsyncMock(
         return_value=Mock(user_id="DEBUG", enabled=True)
     )
@@ -878,7 +923,7 @@ async def test_featuring_cover_uses_seed_title_and_artist_portraits(
     monkeypatch.setattr(provider_module, "get_image_thumb", fetch)
     monkeypatch.setattr(provider_module, "build_three_circle_cover_png", render)
 
-    await provider._set_playlist_cover(playlist, tracks, folder_id)
+    await provider._set_playlist_cover(playlist, tracks, folder_id, color_index=7)
 
     provider.api.get_items.assert_not_awaited()
     provider.mass.music.get_item_by_uri.assert_awaited_once_with(tracks[2].artists[0].uri)
@@ -889,11 +934,39 @@ async def test_featuring_cover_uses_seed_title_and_artist_portraits(
     ]
     portraits = (b"lead", b"support-one", b"support-two")
     assert render.call_args_list == [
-        call("Ft. Radiohead", portraits),
-        call("Ft. Radiohead", portraits, is_dark=True),
+        call("Ft. Radiohead", portraits, color_index=7),
+        call("Ft. Radiohead", portraits, color_index=7, is_dark=True),
     ]
     assert playlist.image is not None
     assert await provider.resolve_image(playlist.image.path) == b"cover"
+
+
+@pytest.mark.parametrize(
+    "folder_id", ["user_artist_playlists_monthly", "global_artist_radio_playlists"]
+)
+async def test_featuring_folder_assigns_cover_indices_in_playlist_order(
+    provider: LastFMRecommendationsEnhancedProvider, monkeypatch: pytest.MonkeyPatch, folder_id: str
+) -> None:
+    """Pass consecutive indices to the renderer for each folder independently."""
+    playlists = [
+        provider._playlist(PlaylistSpec(f"artist-{index}", f"Featuring Artist {index}"))
+        for index in range(23)
+    ]
+    folder = RecommendationFolder(item_id=folder_id, provider=provider.instance_id, name=folder_id)
+    discovery = LastFMDiscovery(provider)
+    collections = LastFMCollections(discovery)
+    monkeypatch.setattr(
+        provider, "_build_recommendation_items", AsyncMock(return_value=UniqueList(playlists))
+    )
+    monkeypatch.setattr(collections, "get_playlist_tracks", AsyncMock(return_value=[]))
+    set_cover = AsyncMock()
+    monkeypatch.setattr(provider, "_set_playlist_cover", set_cover)
+
+    await provider._prepare_folder_playlists(folder, collections, discovery, GENRE_PROFILE, {}, {})
+
+    assert set_cover.await_args_list == [
+        call(playlist, [], folder_id, color_index=index) for index, playlist in enumerate(playlists)
+    ]
 
 
 @pytest.mark.parametrize("locale", ["en_US", "de_DE", "de-DE", "fr_FR"])
@@ -1142,9 +1215,7 @@ async def test_refresh_publishes_prepared_genre_playlists_without_fetching_track
     provider: LastFMRecommendationsEnhancedProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Publish only completed genre selections and reuse their already prepared tracks."""
-    monkeypatch.setattr(
-        LastFMCollections, "get_seasonal_playlist_specs", AsyncMock(return_value=[])
-    )
+    monkeypatch.setattr(LastFMCollections, "get_seasonal_playlist_specs", Mock(return_value=[]))
     selected = Mock(user_id="selected-user", enabled=True)
     provider.mass.config.get.return_value[CONF_RECOMMENDATION_USER_ID] = selected.user_id
     provider.mass.webserver.auth.get_user = AsyncMock(return_value=selected)
@@ -1313,9 +1384,7 @@ async def test_invalid_folder_preserves_other_folders_and_only_same_user_fallbac
         LastFMCollections, "get_genre_profile", AsyncMock(return_value=GENRE_PROFILE)
     )
     monkeypatch.setattr(LastFMCollections, "get_explore_genres", AsyncMock(return_value=()))
-    monkeypatch.setattr(
-        LastFMCollections, "get_seasonal_playlist_specs", AsyncMock(return_value=[])
-    )
+    monkeypatch.setattr(LastFMCollections, "get_seasonal_playlist_specs", Mock(return_value=[]))
     monkeypatch.setattr(provider, "_get_recommendation_folders", AsyncMock(return_value=candidates))
     monkeypatch.setattr(
         provider,

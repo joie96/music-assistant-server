@@ -440,13 +440,15 @@ def test_score_normalization_handles_empty_zero_and_positive_pools(
     assert normalize_scores(scores) == pytest.approx(expected)
 
 
-@pytest.mark.parametrize(("requested", "expected"), [(3, 3), (10, 10), (15, 15), (100, 15)])
+@pytest.mark.parametrize(
+    ("requested", "expected"), [(3, 3), (10, 10), (15, 15), (18, 18), (100, 18)]
+)
 async def test_artist_seed_limit_retains_unmapped_streaming_history(
     discovery: LastFMDiscovery,
     requested: int,
     expected: int,
 ) -> None:
-    """Genre profiles can use fifteen streaming artists without resolving local artist metadata."""
+    """Select up to eighteen streaming artists without resolving local artist metadata."""
     discovery.provider.mass.statistics.get_top_items.return_value = [
         TopItemResult(
             item=ItemMapping(

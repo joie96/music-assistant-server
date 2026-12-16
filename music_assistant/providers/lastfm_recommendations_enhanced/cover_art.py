@@ -2,7 +2,6 @@
 
 from colorsys import hls_to_rgb, rgb_to_hls
 from functools import lru_cache
-from hashlib import sha256
 from io import BytesIO
 from math import cos, isqrt, pi, sin
 from pathlib import Path
@@ -95,11 +94,23 @@ SEASONAL_COLORS = (
     ("#DB68F4", "#480D5F"),
     ("#FF67AF", "#600D3B"),
     ("#FF685E", "#671E25"),
+    ("#F8ADCF", "#6E2D49"),
+    ("#E3C58C", "#5E451C"),
+    ("#C1C3F9", "#33346B"),
+    ("#9BDD8B", "#2E5523"),
+    ("#D7CBC1", "#514037"),
+    ("#8DBDCE", "#244D5C"),
 )
 
 
 def build_circle_with_motifs_cover_png(
-    title: str, *, season_seed: str, portrait: bytes | None = None, is_dark: bool = False
+    title: str,
+    *,
+    season_seed: str,
+    portrait: bytes | None = None,
+    color_index: int = 0,
+    layout_seed: int | None = None,
+    is_dark: bool = False,
 ) -> bytes:
     """Render a heading and scattered motifs around an optional bottom circle."""
     words = title.upper().split()
@@ -110,7 +121,8 @@ def build_circle_with_motifs_cover_png(
             key=lambda index: abs(len(" ".join(words[:index])) - len(" ".join(words[index:]))),
         )
         lines = [" ".join(words[:split]), " ".join(words[split:])]
-    background, foreground = _select_cover_colors(title, SEASONAL_COLORS, is_dark)
+    colors = SEASONAL_COLORS[color_index % len(SEASONAL_COLORS)]
+    background, foreground = _theme_cover_colors(colors, is_dark)
     title_color = _contrasting_title_color(background)
     with Image.new("RGB", (CANVAS_SIZE, CANVAS_SIZE), background) as canvas, BytesIO() as buffer:
         draw = ImageDraw.Draw(canvas)
@@ -126,7 +138,7 @@ def build_circle_with_motifs_cover_png(
             title_bottom = max(
                 title_bottom, draw.textbbox(position, label, font=font, anchor="lt")[3]
             )
-        layout = Random(f"{season_seed}:{title}")  # noqa: S311
+        layout = Random(layout_seed)  # noqa: S311
         if portrait is not None:
             _paste_bottom_circle(canvas, portrait, accent_color=foreground)
         draw.fontmode = "1"
@@ -156,6 +168,12 @@ ARTIST_COVER_COLORS = (
     ("#A5E6DC", "#20564C"),
     ("#AFDCF9", "#284A65"),
     ("#E8B6EA", "#572A59"),
+    ("#76D2FF", "#16485F"),
+    ("#F789AE", "#6B2040"),
+    ("#C1C3F9", "#33346B"),
+    ("#9BDD8B", "#2E5523"),
+    ("#F9AB69", "#682E12"),
+    ("#D7CBC1", "#514037"),
 )
 
 
@@ -163,10 +181,12 @@ def build_three_circle_cover_png(
     title: str,
     portraits: tuple[bytes | None, bytes | None, bytes | None],
     *,
+    color_index: int = 0,
     is_dark: bool = False,
 ) -> bytes:
     """Render a heading above three overlapping circular portraits."""
-    background, foreground = _select_cover_colors(title, ARTIST_COVER_COLORS, is_dark)
+    colors = ARTIST_COVER_COLORS[color_index % len(ARTIST_COVER_COLORS)]
+    background, foreground = _theme_cover_colors(colors, is_dark)
     lead, left, right = portraits
     with Image.new("RGB", (CANVAS_SIZE, CANVAS_SIZE), background) as canvas, BytesIO() as buffer:
         draw = ImageDraw.Draw(canvas)
@@ -318,12 +338,8 @@ def _scattered_motif_layout(
     layout: Random, *, title_bottom: int, has_single_title_line: bool, has_portrait: bool
 ) -> list[tuple[tuple[int, int], int]]:
     gap = _MOTIF_GAP
-    radii = [
-        layout.randint(108, 118),
-        layout.randint(78, 96),
-        layout.randint(_MIN_MOTIF_RADIUS, 68),
-    ]
-    layout.shuffle(radii)
+    radius_caps = [118, 96, 68]
+    layout.shuffle(radius_caps)
     side_right = _BOTTOM_CIRCLE_LEFT - gap
     motif_top = title_bottom + _TITLE_MOTIF_GAP
     side_top = motif_top if has_single_title_line else max(600, motif_top)
@@ -337,11 +353,11 @@ def _scattered_motif_layout(
     motifs = []
     # Account for the snowflake's stroke extending beyond its nominal radius.
     stroke_padding = 8
-    for (left, top, right, bottom), requested_radius in zip(zones, radii, strict=True):
-        radius_limit = (min(right - left, bottom - top) - 1) // 2 - stroke_padding
+    for (left, top, right, bottom), radius_cap in zip(zones, radius_caps, strict=True):
+        radius_limit = min(radius_cap, (min(right - left, bottom - top) - 1) // 2 - stroke_padding)
         if radius_limit < _MIN_MOTIF_RADIUS:
             continue
-        radius = min(requested_radius, radius_limit)
+        radius = layout.randint(_MIN_MOTIF_RADIUS, radius_limit)
         extent = radius + stroke_padding
         center = (
             layout.randint(left + extent, right - extent - 1),
@@ -414,10 +430,8 @@ def _wrap_title_if_needed(
     return min(pairs, key=lambda pair: max(map(font.getlength, pair)))
 
 
-def _select_cover_colors(
-    title: str, palette: tuple[tuple[str, str], ...], is_dark: bool
-) -> tuple[str, str]:
-    background, foreground = palette[sha256(title.encode()).digest()[0] % len(palette)]
+def _theme_cover_colors(colors: tuple[str, str], is_dark: bool) -> tuple[str, str]:
+    background, foreground = colors
     if not is_dark:
         return background, foreground
     hue, _, saturation = rgb_to_hls(*(channel / 255 for channel in bytes.fromhex(background[1:])))

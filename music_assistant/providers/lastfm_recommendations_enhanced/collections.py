@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 SEASONAL_PLAYLIST_FOLDER = "global_seasonal_playlists"
 SEASONAL_PLAYLIST_PREFIX = "global_seasonal_playlist_"
-SEASONAL_TAG_LIMIT = 6
+SEASONAL_PLAYLIST_LIMIT = 12
 PLAYLIST_FAMILIES = {
     "global_genre_playlist_": "global_genre_playlists",
     "user_genre_playlist_": "user_genre_playlists_monthly",
@@ -56,29 +56,36 @@ PERSONAL_GENRE_PLAYLIST_LIMIT = 15
 EXPLORE_GENRE_LIMIT = 30
 TAGS_PER_ARTIST = 5
 PERSONAL_GENRE_ARTIST_TRACK_LIMIT = 10
-PERSONAL_ARTIST_PLAYLIST_LIMIT = 10
-GLOBAL_ARTIST_RADIO_PLAYLIST_LIMIT = 15
+PERSONAL_ARTIST_PLAYLIST_LIMIT = 18
+GLOBAL_ARTIST_RADIO_PLAYLIST_LIMIT = 18
 ALBUM_SEED_LIMIT = 10
 ALBUM_RANDOM_POOL_LIMIT = 10
 ARTIST_PLAYLIST_RANDOM_POOL_LIMIT = 25
 
 
-def seasonal_seed_tags(today: date) -> tuple[str, ...]:
+def seasonal_tags(today: date) -> tuple[str, ...]:
     """Use local calendar dates; short occasions take priority over the season."""
     month_day = (today.month, today.day)
     if month_day >= (12, 27) or month_day <= (1, 3):
-        return ("new year",)
+        return ("new year", "new years eve", "eurodance")
     if today.month == 12 or month_day <= (1, 6):
-        return ("weihnachten", "christmas")
+        return (
+            "weihnachten",
+            "christmas",
+            "christmas carols",
+            "instrumental christmas",
+            "christmas jazz",
+            "christmas soul",
+        )
     if (10, 15) <= month_day <= (10, 31):
-        return ("halloween",)
+        return ("halloween", "horror soundtrack", "halloween party", "horror punk")
     if 3 <= today.month <= 5:
-        return ("spring",)
+        return ("spring", "springtime", "sunshine pop")
     if 6 <= today.month <= 8:
-        return ("summer",)
+        return ("summer", "surf rock", "tropical house")
     if 9 <= today.month <= 11:
-        return ("autumn",)
-    return ("winter",)
+        return ("autumn", "autumnal", "rainy day")
+    return ("winter", "winter ambient", "winter music")
 
 
 class LastFMCollections:
@@ -230,7 +237,7 @@ class LastFMCollections:
             ]
         if folder_id == SEASONAL_PLAYLIST_FOLDER:
             if self._seasonal_recipes is None:
-                self._seasonal_recipes = await self.get_seasonal_playlist_specs(now().date())
+                self._seasonal_recipes = self.get_seasonal_playlist_specs(now().date())
             return self._seasonal_recipes
         if folder_id == "user_genre_playlists_monthly":
             categories = (await self.get_genre_profile()).genres
@@ -256,32 +263,15 @@ class LastFMCollections:
             ]
         return []
 
-    async def get_seasonal_playlist_specs(self, today: date) -> list[PlaylistSpec]:
-        """Keep primary seeds first, followed by distinct related tags within their quotas."""
-        seeds = seasonal_seed_tags(today)
-        selected = dict.fromkeys(seeds)
-        quota = (SEASONAL_TAG_LIMIT - len(seeds)) // len(seeds)
-        for seed in seeds:
-            try:
-                similar = await self.provider.api.get_items(
-                    "tag.getSimilar", {"tag": seed}, limit=15
-                )
-            except MediaNotFoundError:
-                continue
-            previous_count = len(selected)
-            for candidate in similar:
-                tag = " ".join(candidate.name.casefold().split())
-                if tag:
-                    selected.setdefault(tag)
-                if len(selected) - previous_count == quota:
-                    break
+    def get_seasonal_playlist_specs(self, today: date) -> list[PlaylistSpec]:
+        """Return the active season's curated mixes in display order."""
         return [
             PlaylistSpec(
                 f"{SEASONAL_PLAYLIST_PREFIX}{sha256(tag.encode()).hexdigest()}",
                 tag.title(),
                 tag=tag,
             )
-            for tag in selected
+            for tag in seasonal_tags(today)
         ]
 
     async def get_playlist_spec(self, item_id: str) -> PlaylistSpec:

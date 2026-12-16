@@ -10,7 +10,9 @@ from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
+from itertools import zip_longest
 from pathlib import Path
+from random import getrandbits
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -64,6 +66,7 @@ from music_assistant.providers.lastfm_recommendations_enhanced.catalog import (
 from music_assistant.providers.lastfm_recommendations_enhanced.collections import (
     PLAYLIST_FAMILIES,
     SEASONAL_PLAYLIST_FOLDER,
+    SEASONAL_PLAYLIST_LIMIT,
     LastFMCollections,
 )
 from music_assistant.providers.lastfm_recommendations_enhanced.constants import (
@@ -403,7 +406,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         collections: LastFMCollections,
         playlists: dict[str, tuple[Playlist, list[Track]]],
     ) -> RecommendationFolder:
-        """Prepare up to six tag mixes and one native playlist hit per tag."""
+        """Place curated mixes first and fill remaining slots with native playlists."""
         texts = await self._get_media_texts("recommendations")
         text = texts[SEASONAL_PLAYLIST_FOLDER]
         folder = RecommendationFolder(
@@ -412,10 +415,10 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             name=text["name"],
             subtitle=text["subtitle"],
         )
-        provider_hits: UniqueList[Playlist] = UniqueList()
         recipes = await collections.get_playlist_specs(SEASONAL_PLAYLIST_FOLDER)
         season_seed = (recipes[0].tag or "") if recipes else ""
         providers = self.mass.music.get_unique_providers()
+        provider_hits: list[list[Playlist]] = []
         for recipe in recipes:
             try:
                 tracks = await collections.get_playlist_tracks(recipe.item_id)
@@ -424,17 +427,30 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             if tracks:
                 playlist = self._playlist(recipe)
                 await self._set_playlist_cover(
-                    playlist, tracks, SEASONAL_PLAYLIST_FOLDER, season_seed=season_seed
+                    playlist,
+                    tracks,
+                    SEASONAL_PLAYLIST_FOLDER,
+                    season_seed=season_seed,
+                    color_index=len(folder.items),
                 )
                 playlists[recipe.item_id] = (playlist, tracks)
                 folder.items.append(playlist)
-            if providers:
+            if providers and recipe.tag:
                 results = await self.mass.music.search(
-                    recipe.tag, media_types=[MediaType.PLAYLIST], limit=1, providers=providers
+                    recipe.tag,
+                    media_types=[MediaType.PLAYLIST],
+                    limit=SEASONAL_PLAYLIST_LIMIT,
+                    providers=providers,
                 )
-                if results.playlists and results.playlists[0].available:
-                    provider_hits.append(results.playlists[0])
-        folder.items.extend(provider_hits)
+                provider_hits.append(
+                    [playlist for playlist in results.playlists if playlist.available]
+                )
+        for ranked_hits in zip_longest(*provider_hits):
+            for hit in ranked_hits:
+                if hit is not None:
+                    folder.items.append(hit)
+                    if len(folder.items) == SEASONAL_PLAYLIST_LIMIT:
+                        return folder
         return folder
 
     @with_request_priority(RequestPriority.LOW)
@@ -585,6 +601,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             folder.items = await self._build_recommendation_items(
                 folder.item_id, genre_profile=genre_profile, discovery=discovery
             )
+        color_index = 0
         for item in folder.items:
             if (
                 isinstance(item, Playlist)
@@ -596,7 +613,13 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
                     if item.item_id in prepared_tracks
                     else await collections.get_playlist_tracks(item.item_id)
                 )
-                await self._set_playlist_cover(item, tracks, folder.item_id)
+                if folder.item_id in FEATURING_COVER_FOLDERS:
+                    await self._set_playlist_cover(
+                        item, tracks, folder.item_id, color_index=color_index
+                    )
+                    color_index += 1
+                else:
+                    await self._set_playlist_cover(item, tracks, folder.item_id)
                 staged[item.item_id] = (item, tracks)
 
     @contextmanager
@@ -637,24 +660,35 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         self.logger.debug("Last.fm refresh retry scheduled delay=%.0fs", delay)
 
     async def _set_playlist_cover(
-        self, playlist: Playlist, tracks: list[Track], folder_id: str, *, season_seed: str = ""
+        self,
+        playlist: Playlist,
+        tracks: list[Track],
+        folder_id: str,
+        *,
+        season_seed: str = "",
+        color_index: int = 0,
     ) -> None:
         """Attach the server cover for a prepared playlist."""
         dark_payload = None
         if folder_id == SEASONAL_PLAYLIST_FOLDER:
             artist = next((artist for track in tracks for artist in track.artists), None)
             portrait = await self._read_portrait(artist)
+            layout_seed = getrandbits(64)
             payload = await asyncio.to_thread(
                 build_circle_with_motifs_cover_png,
                 playlist.name,
                 season_seed=season_seed,
                 portrait=portrait,
+                color_index=color_index,
+                layout_seed=layout_seed,
             )
             dark_payload = await asyncio.to_thread(
                 build_circle_with_motifs_cover_png,
                 playlist.name,
                 season_seed=season_seed,
                 portrait=portrait,
+                color_index=color_index,
+                layout_seed=layout_seed,
                 is_dark=True,
             )
         elif folder_id == "global_mood_playlists":
@@ -662,7 +696,9 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             payload = await asyncio.to_thread(build_mood_cover_png, mood_key)
             dark_payload = await asyncio.to_thread(build_mood_cover_png, mood_key, is_dark=True)
         elif folder_id in FEATURING_COVER_FOLDERS:
-            payload, dark_payload = await self._render_featuring_covers(playlist, tracks)
+            payload, dark_payload = await self._render_featuring_covers(
+                playlist, tracks, color_index=color_index
+            )
         else:
             payload = await self._render_track_cover(playlist, tracks)
         digest = sha256(payload)
@@ -716,7 +752,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         return await asyncio.to_thread(build_split_cover_png, playlist.name, images, "")
 
     async def _render_featuring_covers(
-        self, playlist: Playlist, tracks: list[Track]
+        self, playlist: Playlist, tracks: list[Track], *, color_index: int
     ) -> tuple[bytes, bytes]:
         """Use the seed artist's name and portraits from the prepared tracks."""
         seed = playlist.name.removeprefix("Featuring ")
@@ -738,8 +774,16 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             await self._read_portrait(next(supporting, None)),
         )
         return (
-            await asyncio.to_thread(build_three_circle_cover_png, title, portraits),
-            await asyncio.to_thread(build_three_circle_cover_png, title, portraits, is_dark=True),
+            await asyncio.to_thread(
+                build_three_circle_cover_png, title, portraits, color_index=color_index
+            ),
+            await asyncio.to_thread(
+                build_three_circle_cover_png,
+                title,
+                portraits,
+                color_index=color_index,
+                is_dark=True,
+            ),
         )
 
     async def _read_portrait(self, artist: Artist | ItemMapping | None) -> bytes | None:

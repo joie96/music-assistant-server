@@ -58,75 +58,73 @@ def artist_playlist_resolver(collections: LastFMCollections) -> LastFMDiscovery:
     return resolver
 
 
-async def test_personal_artist_playlist_recipes_use_ten_ma_seeds(
+async def test_personal_artist_playlist_recipes_use_eighteen_ma_seeds(
     collections: LastFMCollections,
 ) -> None:
-    """Ten weighted MA artists create ten distinct lightweight recipes, not fifteen."""
+    """Cap distinct personal playlist recipes at eighteen MA artists."""
     collections.discovery.get_seeds.return_value = [
-        PersonalSeed(f"Artist {index}", identity=f"artist://library/{index}") for index in range(15)
+        PersonalSeed(f"Artist {index}", identity=f"artist://library/{index}") for index in range(20)
     ]
     recipes = await collections.get_playlist_specs("user_artist_playlists_monthly")
-    assert len(recipes) == len({recipe.item_id for recipe in recipes}) == 10
-    assert [recipe.artist for recipe in recipes] == [f"Artist {index}" for index in range(10)]
+    assert len(recipes) == len({recipe.item_id for recipe in recipes}) == 18
+    assert [recipe.artist for recipe in recipes] == [f"Artist {index}" for index in range(18)]
     assert [recipe.name for recipe in recipes] == [
-        f"Featuring Artist {index}" for index in range(10)
+        f"Featuring Artist {index}" for index in range(18)
     ]
-    collections.discovery.get_seeds.assert_awaited_once_with(MediaType.ARTIST, limit=10)
+    collections.discovery.get_seeds.assert_awaited_once_with(MediaType.ARTIST, limit=18)
     collections.provider.api.get_items.assert_not_awaited()
 
 
-async def test_christmas_recipes_take_two_distinct_related_tags_per_seed(
-    collections: LastFMCollections,
+@pytest.mark.parametrize(
+    ("today", "tags"),
+    [
+        (date(2027, 1, 3), ["new year", "new years eve", "eurodance"]),
+        (
+            date(2027, 1, 4),
+            [
+                "weihnachten",
+                "christmas",
+                "christmas carols",
+                "instrumental christmas",
+                "christmas jazz",
+                "christmas soul",
+            ],
+        ),
+        (date(2027, 1, 7), ["winter", "winter ambient", "winter music"]),
+        (date(2027, 3, 1), ["spring", "springtime", "sunshine pop"]),
+        (date(2027, 6, 1), ["summer", "surf rock", "tropical house"]),
+        (date(2027, 10, 14), ["autumn", "autumnal", "rainy day"]),
+        (date(2027, 10, 15), ["halloween", "horror soundtrack", "halloween party", "horror punk"]),
+    ],
+)
+def test_seasonal_recipes_use_curated_tags_without_api_calls(
+    collections: LastFMCollections, today: date, tags: list[str]
 ) -> None:
-    """Keep both seeds and fill their quotas without counting shared matches twice."""
-    collections.provider.api.get_items.side_effect = [
-        [LastFMItem(name) for name in ("christmas", "Weihnachtslieder", "Christmas Jazz", "skip")],
-        [LastFMItem(name) for name in (" CHRISTMAS   JAZZ ", "Jazzy Christmas", "Xmas", "skip")],
-    ]
-    recipes = await collections.get_seasonal_playlist_specs(date(2026, 12, 16))
-    assert [recipe.name for recipe in recipes] == [
-        "Weihnachten",
-        "Christmas",
-        "Weihnachtslieder",
-        "Christmas Jazz",
-        "Jazzy Christmas",
-        "Xmas",
-    ]
-    assert len({recipe.item_id for recipe in recipes}) == 6
-    assert collections.provider.api.get_items.await_count == 2
+    """Prefer calendar events over the season and preserve the curated order."""
+    recipes = collections.get_seasonal_playlist_specs(today)
+    assert [recipe.tag for recipe in recipes] == tags
+    assert [recipe.name for recipe in recipes] == [tag.title() for tag in tags]
+    assert len({recipe.item_id for recipe in recipes}) == len(tags)
+    collections.provider.api.get_items.assert_not_called()
 
 
-async def test_new_year_recipe_takes_five_ranked_tags_and_precedes_christmas(
-    collections: LastFMCollections,
-) -> None:
-    """Resolve the year boundary to one event with one six-tag quota."""
-    collections.provider.api.get_items.return_value = [
-        LastFMItem(f"Tag {rank}") for rank in range(7)
-    ]
-    recipes = await collections.get_seasonal_playlist_specs(date(2027, 1, 1))
-    assert [recipe.tag for recipe in recipes] == ["new year", *(f"tag {rank}" for rank in range(5))]
-    collections.provider.api.get_items.assert_awaited_once_with(
-        "tag.getSimilar", {"tag": "new year"}, limit=15
-    )
-
-
-@pytest.mark.parametrize("artist_count", [0, 2, 15, 50])
-async def test_global_artist_radios_create_up_to_fifteen_ranked_playlists(
+@pytest.mark.parametrize("artist_count", [0, 2, 18, 50])
+async def test_global_artist_radios_create_up_to_eighteen_ranked_playlists(
     collections: LastFMCollections, artist_count: int
 ) -> None:
-    """One chart response supplies at most fifteen public radio recipes in chart order."""
+    """One chart response supplies at most eighteen public radio recipes in chart order."""
     collections.provider.api.get_items.return_value = [
         LastFMItem(f"Artist {rank}", mbid=f"artist-{rank}") for rank in range(artist_count)
     ]
 
     recipes = await collections.get_playlist_specs("global_artist_radio_playlists")
 
-    assert len(recipes) == len({recipe.item_id for recipe in recipes}) == min(artist_count, 15)
+    assert len(recipes) == len({recipe.item_id for recipe in recipes}) == min(artist_count, 18)
     assert [recipe.artist for recipe in recipes] == [
-        f"Artist {rank}" for rank in range(min(artist_count, 15))
+        f"Artist {rank}" for rank in range(min(artist_count, 18))
     ]
     assert [recipe.name for recipe in recipes] == [
-        f"Featuring Artist {rank}" for rank in range(min(artist_count, 15))
+        f"Featuring Artist {rank}" for rank in range(min(artist_count, 18))
     ]
     assert all(not recipe.personal for recipe in recipes)
     collections.provider.api.get_items.assert_awaited_once_with("chart.getTopArtists", limit=50)

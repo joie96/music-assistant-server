@@ -1,5 +1,6 @@
 """Pixel and label contracts for generated playlist covers."""
 
+from collections import Counter
 from io import BytesIO
 from random import Random
 
@@ -77,6 +78,29 @@ def test_cover_centers_the_three_framed_circles(title: str, is_dark: bool) -> No
         assert cover.getpixel((246, center)) == lead_color
 
 
+@pytest.mark.parametrize("is_dark", [False, True])
+@pytest.mark.parametrize("cover_type", ["featuring", "seasonal"])
+def test_cover_colors_repeat_only_after_twenty_distinct_backgrounds(
+    is_dark: bool, cover_type: str
+) -> None:
+    """Cycle evenly through all colors independently of the title."""
+    backgrounds = []
+    for color_index in range(43):
+        if cover_type == "seasonal":
+            payload = build_circle_with_motifs_cover_png(
+                "Winter Mix", season_seed="winter", color_index=color_index, is_dark=is_dark
+            )
+        else:
+            payload = build_three_circle_cover_png(
+                "Ft. Muse", (None, None, None), color_index=color_index, is_dark=is_dark
+            )
+        with Image.open(BytesIO(payload)) as cover:
+            backgrounds.append(cover.getpixel((0, 0)))
+    assert len(set(backgrounds[:20])) == 20
+    assert backgrounds[20:40] == backgrounds[:20]
+    assert sorted(Counter(backgrounds).values()) == [2] * 17 + [3] * 3
+
+
 def test_layered_portrait_cover_wraps_long_title_above_portraits() -> None:
     """Keep both lines legible without letting the title touch the portrait band."""
     payload = build_three_circle_cover_png("Ft. Queens of the Stone Age", (None, None, None))
@@ -138,11 +162,16 @@ def test_seasonal_portrait_keeps_original_color_and_has_variable_surrounding_mot
     """Crop the centered portrait at the bottom and keep motifs stable across themes."""
     portrait = image_bytes("black")
     layouts = set()
-    for title in ("Christmas Jazz", "Christmas Rock", "Christmas Soul", "Christmas Pop"):
+    for color_index in range(4):
         theme_layouts = []
         for is_dark in (False, True):
             payload = build_circle_with_motifs_cover_png(
-                title, season_seed="weihnachten", portrait=portrait, is_dark=is_dark
+                "Christmas Jazz",
+                season_seed="weihnachten",
+                portrait=portrait,
+                color_index=color_index,
+                layout_seed=color_index,
+                is_dark=is_dark,
             )
             with Image.open(BytesIO(payload)) as cover:
                 middle = CANVAS_SIZE // 2
@@ -172,19 +201,34 @@ def test_seasonal_portrait_keeps_original_color_and_has_variable_surrounding_mot
     assert len(layouts) == 4
 
 
+def test_seasonal_motif_layout_ignores_title_text_with_same_heading_bounds() -> None:
+    """Keep the same decoration when only the heading's glyph order changes."""
+    first = build_circle_with_motifs_cover_png("METAL", season_seed="winter", layout_seed=4)
+    second = build_circle_with_motifs_cover_png("LAMET", season_seed="winter", layout_seed=4)
+    with (
+        Image.open(BytesIO(first)) as first_cover,
+        Image.open(BytesIO(second)) as second_cover,
+        ImageChops.difference(first_cover, second_cover) as difference,
+    ):
+        bounds = difference.getbbox()
+        assert bounds is not None
+        assert bounds[3] < 250
+
+
 def test_seasonal_cover_motif_depends_on_seed_not_title() -> None:
-    """Give every season a distinct motif even when the playlist name is identical."""
-    motifs = set()
+    """Distinguish seasonal motifs while keeping the shared spring and Christmas star."""
+    motifs = {}
     for seed in ("weihnachten", "new year", "winter", "spring", "summer", "autumn", "halloween"):
-        payload = build_circle_with_motifs_cover_png("Jazz Mix", season_seed=seed)
+        payload = build_circle_with_motifs_cover_png("Jazz Mix", season_seed=seed, layout_seed=7)
         with (
             Image.open(BytesIO(payload)) as cover,
             cover.crop((0, 550, CANVAS_SIZE, CANVAS_SIZE)) as decoration,
         ):
             assert decoration.getcolors(maxcolors=2) is not None
             assert len(decoration.getcolors(maxcolors=2) or ()) == 2
-            motifs.add(decoration.tobytes())
-    assert len(motifs) == 7
+            motifs[seed] = decoration.tobytes()
+    assert motifs["spring"] == motifs["weihnachten"]
+    assert len(set(motifs.values())) == 6
 
 
 @pytest.mark.parametrize("has_portrait", [False, True])
@@ -198,7 +242,9 @@ def test_seasonal_motifs_keep_clear_of_title_portrait_and_edges(
     portrait = image_bytes("black") if has_portrait else None
     title = "Jazz Mix"
     plain = build_circle_with_motifs_cover_png(title, season_seed="", portrait=portrait)
-    decorated = build_circle_with_motifs_cover_png(title, season_seed=seed, portrait=portrait)
+    decorated = build_circle_with_motifs_cover_png(
+        title, season_seed=seed, portrait=portrait, layout_seed=7
+    )
     with (
         Image.open(BytesIO(plain)) as base,
         Image.open(BytesIO(decorated)) as cover,
@@ -253,7 +299,10 @@ def test_single_line_cover_motifs_can_use_the_extra_space(has_portrait: bool) ->
     """Use the space above the two-line motif zone without touching the heading."""
     title = "METAL"
     payload = build_circle_with_motifs_cover_png(
-        title, season_seed="weihnachten", portrait=image_bytes("red") if has_portrait else None
+        title,
+        season_seed="weihnachten",
+        portrait=image_bytes("red") if has_portrait else None,
+        layout_seed=7,
     )
     with (
         Image.open(BytesIO(payload)) as cover,
