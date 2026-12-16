@@ -10,6 +10,7 @@ from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -677,20 +678,21 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             await self._read_portrait(next(supporting, None)),
             await self._read_portrait(next(supporting, None)),
         )
+        motif_seed = token_hex(8)
         return (
             await asyncio.to_thread(
                 build_multiple_circles_with_motifs_cover_png,
                 title,
                 portraits,
                 genre_tag=genre_tag,
-                motif_seed=seed_key,
+                motif_seed=motif_seed,
             ),
             await asyncio.to_thread(
                 build_multiple_circles_with_motifs_cover_png,
                 title,
                 portraits,
                 genre_tag=genre_tag,
-                motif_seed=seed_key,
+                motif_seed=motif_seed,
                 is_dark=True,
             ),
         )

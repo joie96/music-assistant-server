@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 CANVAS_SIZE = 1200
 _MOTIF_GAP = 36
+_TITLE_MOTIF_GAP = 80
 
 TOP_INSET_HEIGHT = 210
 PLACEHOLDER_COLORS = ("#2C2C2C", "#1F1F1F", "#151515", "#080808")
@@ -185,8 +186,8 @@ def build_multiple_circles_with_motifs_cover_png(
             title_bottom = max(
                 title_bottom, draw.textbbox(position, label, font=font, anchor="lt")[3]
             )
-        layout = Random(f"genre:{motif_seed}:{title}")  # noqa: S311
-        motif_top = title_bottom + _MOTIF_GAP
+        layout = Random(motif_seed)  # noqa: S311
+        motif_top = title_bottom + _TITLE_MOTIF_GAP
         if len(lines) > 1:
             motif_top = max(445, motif_top)
         _draw_genre_motifs(draw, layout, genre_tag, motif_top, foreground)
@@ -358,7 +359,7 @@ def _draw_genre_motifs(
     draw: ImageDraw.ImageDraw, layout: Random, genre_tag: str, top: int, color: str
 ) -> None:
     glyphs = _genre_symbols(genre_tag)
-    glyph = glyphs[0] if len(glyphs) == 1 else layout.choice(glyphs)
+    glyph = glyphs[int(layout.random() * len(glyphs))]
     gap = _MOTIF_GAP
     bottom = _BOTTOM_CIRCLE_TOP - gap
     third = CANVAS_SIZE // 3
@@ -370,13 +371,22 @@ def _draw_genre_motifs(
         (third + gap // 2, 2 * third - gap // 2),
         (2 * third + gap // 2, CANVAS_SIZE - 80),
     )
-    for (left, right), size in zip(zones, sizes, strict=True):
+    for (left, right), requested_size in zip(zones, sizes, strict=True):
+        size = requested_size
         font = _load_material_font(size)
         ink_left, ink_top, ink_right, ink_bottom = draw.textbbox(
             (0, 0), glyph, font=font, anchor="lt"
         )
-        horizontal = layout.randint(left - ink_left, right - ink_right)
-        vertical = layout.randint(top - ink_top, bottom - ink_bottom)
+        while ink_bottom - ink_top > bottom - top:
+            size -= 1
+            font = _load_material_font(size)
+            ink_left, ink_top, ink_right, ink_bottom = draw.textbbox(
+                (0, 0), glyph, font=font, anchor="lt"
+            )
+        horizontal_slack = right - left - (ink_right - ink_left)
+        vertical_slack = bottom - top - (ink_bottom - ink_top)
+        horizontal = left - ink_left + round(layout.random() * horizontal_slack)
+        vertical = top - ink_top + round(layout.random() * vertical_slack)
         draw.text((horizontal, vertical), glyph, font=font, fill=color, anchor="lt")
 
 
@@ -387,7 +397,7 @@ def _scattered_motif_layout(
     radii = [layout.randint(108, 118), layout.randint(78, 96), layout.randint(54, 68)]
     layout.shuffle(radii)
     side_right = _BOTTOM_CIRCLE_LEFT - gap
-    motif_top = title_bottom + gap
+    motif_top = title_bottom + _TITLE_MOTIF_GAP
     side_top = motif_top if has_single_title_line else max(600, motif_top)
     middle_top = (
         motif_top if has_single_title_line else max(445 if has_portrait else 650, motif_top)

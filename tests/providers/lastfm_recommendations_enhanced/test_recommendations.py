@@ -891,9 +891,11 @@ async def test_featuring_cover_uses_ranked_genre_and_artists_not_track_artwork(
         "Blur.png",
     ]
     portraits = (b"lead", b"support-one", b"support-two")
+    motif_seed = render.call_args_list[0].kwargs["motif_seed"]
+    assert len(motif_seed) == 16
     assert render.call_args_list == [
-        call("Indie Rock", portraits, genre_tag="indie rock", motif_seed="radiohead"),
-        call("Indie Rock", portraits, genre_tag="indie rock", motif_seed="radiohead", is_dark=True),
+        call("Indie Rock", portraits, genre_tag="indie rock", motif_seed=motif_seed),
+        call("Indie Rock", portraits, genre_tag="indie rock", motif_seed=motif_seed, is_dark=True),
     ]
     assert playlist.image is not None
     assert await provider.resolve_image(playlist.image.path) == b"cover"

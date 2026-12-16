@@ -1,6 +1,7 @@
 """Pixel and label contracts for generated playlist covers."""
 
 from io import BytesIO
+from random import Random
 
 import pytest
 from PIL import Image, ImageChops, ImageDraw, ImageFont
@@ -9,6 +10,7 @@ from music_assistant.providers.lastfm_recommendations_enhanced.cover_art import 
     CANVAS_SIZE,
     PLACEHOLDER_COLORS,
     TOP_INSET_HEIGHT,
+    _draw_genre_motifs,
     _draw_seasonal_motif,
     _genre_symbols,
     _load_material_font,
@@ -150,6 +152,17 @@ def test_genre_motifs_use_music_note_choices_for_default_tags(tag: str) -> None:
         assert bytes(font.getmask(glyph)) != bytes(font.getmask("\uffff"))
 
 
+def test_genre_motifs_use_the_same_random_stream_for_different_glyphs() -> None:
+    """Keep glyph selection and available space from changing the layout draws."""
+    metal_layout = Random(31)  # noqa: S311
+    fallback_layout = Random(31)  # noqa: S311
+    with Image.new("RGB", (CANVAS_SIZE, CANVAS_SIZE)) as canvas:
+        draw = ImageDraw.Draw(canvas)
+        _draw_genre_motifs(draw, metal_layout, "metal", 300, "red")
+        _draw_genre_motifs(draw, fallback_layout, "folk", 460, "blue")
+    assert metal_layout.getstate() == fallback_layout.getstate()
+
+
 def test_genre_motifs_randomize_three_positions_without_changing_between_themes() -> None:
     """Place three different-sized motifs above the lead portrait with clear gaps."""
     layouts = []
@@ -282,7 +295,7 @@ def test_seasonal_cover_motif_depends_on_seed_not_title() -> None:
 def test_seasonal_motifs_keep_clear_of_title_portrait_and_edges(
     seed: str, has_portrait: bool
 ) -> None:
-    """Leave at least 36 empty pixels between seasonal motifs and surrounding content."""
+    """Leave 80 pixels below the title and 36 around portraits and edges."""
     portrait = image_bytes("black") if has_portrait else None
     title = "Jazz Mix"
     plain = build_circle_with_motifs_cover_png(title, season_seed="", portrait=portrait)
@@ -301,7 +314,7 @@ def test_seasonal_motifs_keep_clear_of_title_portrait_and_edges(
         assert title_bounds is not None
         left, top, right, bottom = bounds
         assert min(left, top, CANVAS_SIZE - right, CANVAS_SIZE - bottom) >= 36
-        assert top - title_bounds[3] >= 36
+        assert top - title_bounds[3] >= 80
         for start, end in ((0, 300), (300, 900), (900, CANVAS_SIZE)):
             with motifs.crop((start, 0, end, CANVAS_SIZE)) as zone:
                 assert zone.getbbox() is not None
@@ -348,7 +361,7 @@ def test_single_line_cover_motifs_can_use_the_extra_space(layout: str) -> None:
         motif_bounds = motif_ink.getbbox()
         assert heading_bounds is not None
         assert motif_bounds is not None
-        assert 230 + motif_bounds[1] - heading_bounds[3] >= 36
+        assert 230 + motif_bounds[1] - heading_bounds[3] >= 80
 
 
 @pytest.mark.parametrize(
