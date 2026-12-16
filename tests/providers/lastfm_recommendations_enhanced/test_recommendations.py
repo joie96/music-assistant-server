@@ -381,24 +381,34 @@ async def test_server_language_is_read_again_for_each_folder_build(
     assert all(first.name != second.name for first, second in zip(english, german, strict=True))
 
 
-@pytest.mark.parametrize("genre_count", [0, 1, 3, 5])
-async def test_global_genre_rows_are_limited_to_three_without_limiting_playlists(
-    provider: LastFMRecommendationsEnhancedProvider, genre_count: int
+@pytest.mark.parametrize("genre_count", [0, 1, 2, 3, 5, 20])
+async def test_global_genre_rows_share_one_sample_without_limiting_playlists(
+    provider: LastFMRecommendationsEnhancedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    genre_count: int,
 ) -> None:
-    """Advertise the first three album and artist genres without limiting genre playlists."""
+    """Sample both global row families from the same bounded pool, not the playlist pool."""
     categories = []
-    for name in ("jazz", "rock", "pop", "classical", "blues"):
-        category = genre_for_tag(name)
+    for index in range(genre_count):
+        category = genre_for_tag(f"genre {index}")
         assert category is not None
         categories.append(category)
-    genres = tuple(categories[:genre_count])
+    genres = tuple(categories)
     profile = GenreProfile(genres, explore_genres=genres)
+    pool = genres[:15]
+    selected = list(pool[-3:])
+    draw = Mock(return_value=selected)
+    monkeypatch.setattr(provider_module, "sample", draw)
 
     folders = await provider._get_recommendation_folders(genre_profile=profile)
 
+    if genre_count > 3:
+        draw.assert_called_once_with(pool, 3)
+    else:
+        draw.assert_not_called()
     for prefix, expected in (
-        ("global_genre_albums", genres[:3]),
-        ("global_genre_artists", genres[:3]),
+        ("global_genre_albums", selected),
+        ("global_genre_artists", selected),
         ("user_genre_artists", genres[:3]),
     ):
         assert [

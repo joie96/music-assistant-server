@@ -12,7 +12,7 @@ from functools import partial
 from hashlib import sha256
 from itertools import zip_longest
 from pathlib import Path
-from random import getrandbits
+from random import getrandbits, sample
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -278,6 +278,8 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             )
             for folder_id, name in EXTRA_FOLDERS
         )
+        explore_pool = genre_profile.explore_genres[:15]
+        explore_rows = sample(explore_pool, 3) if len(explore_pool) > 3 else list(explore_pool)
         folders.extend(
             RecommendationFolder(
                 item_id=f"{prefix}_{category.key}",
@@ -288,9 +290,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             )
             for prefix, label in GENRE_FOLDER_FAMILIES
             for category in (
-                genre_profile.genres[:3]
-                if prefix == "user_genre_artists"
-                else genre_profile.explore_genres[:3]
+                genre_profile.genres[:3] if prefix == "user_genre_artists" else explore_rows
             )
         )
         texts = await self._get_media_texts("recommendations")
