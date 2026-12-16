@@ -1,6 +1,7 @@
 """Bounded generated collections and dynamic playlist contracts."""
 
 import logging
+from datetime import date
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -72,6 +73,41 @@ async def test_personal_artist_playlist_recipes_use_ten_ma_seeds(
     ]
     collections.discovery.get_seeds.assert_awaited_once_with(MediaType.ARTIST, limit=10)
     collections.provider.api.get_items.assert_not_awaited()
+
+
+async def test_christmas_recipes_take_two_distinct_related_tags_per_seed(
+    collections: LastFMCollections,
+) -> None:
+    """Keep both seeds and fill their quotas without counting shared matches twice."""
+    collections.provider.api.get_items.side_effect = [
+        [LastFMItem(name) for name in ("christmas", "Weihnachtslieder", "Christmas Jazz", "skip")],
+        [LastFMItem(name) for name in (" CHRISTMAS   JAZZ ", "Jazzy Christmas", "Xmas", "skip")],
+    ]
+    recipes = await collections.get_seasonal_playlist_specs(date(2026, 12, 16))
+    assert [recipe.name for recipe in recipes] == [
+        "Weihnachten",
+        "Christmas",
+        "Weihnachtslieder",
+        "Christmas Jazz",
+        "Jazzy Christmas",
+        "Xmas",
+    ]
+    assert len({recipe.item_id for recipe in recipes}) == 6
+    assert collections.provider.api.get_items.await_count == 2
+
+
+async def test_new_year_recipe_takes_five_ranked_tags_and_precedes_christmas(
+    collections: LastFMCollections,
+) -> None:
+    """Resolve the year boundary to one event with one six-tag quota."""
+    collections.provider.api.get_items.return_value = [
+        LastFMItem(f"Tag {rank}") for rank in range(7)
+    ]
+    recipes = await collections.get_seasonal_playlist_specs(date(2027, 1, 1))
+    assert [recipe.tag for recipe in recipes] == ["new year", *(f"tag {rank}" for rank in range(5))]
+    collections.provider.api.get_items.assert_awaited_once_with(
+        "tag.getSimilar", {"tag": "new year"}, limit=15
+    )
 
 
 @pytest.mark.parametrize("artist_count", [0, 2, 15, 50])
@@ -1121,13 +1157,13 @@ async def test_popular_albums_never_walk_discographies(
 
 
 @pytest.mark.parametrize("failure", [None, "empty", "missing"])
-async def test_personal_genre_playlists_stop_after_ten_successes_in_weight_order(
+async def test_personal_genre_playlists_stop_after_fifteen_successes_in_weight_order(
     collections: LastFMCollections, monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
     """Rank genres before fetching tracks and only query a reserve after a failed genre."""
-    categories = [genre_for_tag(f"Genre {index}") for index in range(15)]
+    categories = [genre_for_tag(f"Genre {index}") for index in range(20)]
     assert all(category is not None for category in categories)
-    scores = [(category, float(15 - index)) for index, category in enumerate(categories)]
+    scores = [(category, float(20 - index)) for index, category in enumerate(categories)]
     monkeypatch.setattr(collections, "_genre_scores", AsyncMock(side_effect=[scores[::-1], []]))
     artist = Artist(item_id="a", provider="library", name="Artist", provider_mappings=set())
     track = Track(
@@ -1156,12 +1192,12 @@ async def test_personal_genre_playlists_stop_after_ten_successes_in_weight_order
         UniqueList([track]) if candidates else UniqueList()
     )
     completed = await collections.get_personal_genre_playlists()
-    assert len(completed) == 10
+    assert len(completed) == 15
     offset = int(failure is not None)
     assert [recipe.tag for recipe, _tracks in completed] == [
-        f"genre {index}" for index in range(offset, offset + 10)
+        f"genre {index}" for index in range(offset, offset + 15)
     ]
-    assert requested == [f"genre {index}" for index in range(10 + offset)]
+    assert requested == [f"genre {index}" for index in range(15 + offset)]
 
 
 @pytest.mark.parametrize("error_type", [RateLimited, ResourceTemporarilyUnavailable])
@@ -1345,7 +1381,7 @@ async def test_dynamic_genre_folder_routes_only_profile_ids(
 async def test_global_explore_tags_are_bounded_deduplicated_and_not_personal(
     collections: LastFMCollections,
 ) -> None:
-    """One global list supplies up to twenty Explore categories without personal seeds."""
+    """One global list supplies up to 30 Explore playlists without personal seeds."""
     collections.discovery.get_seeds.side_effect = AssertionError("Explore must not read seeds")
     collections.provider.api.get_items.return_value = [
         LastFMItem("seen live"),
@@ -1355,9 +1391,11 @@ async def test_global_explore_tags_are_bounded_deduplicated_and_not_personal(
         *[LastFMItem(f"Genre {index}") for index in range(40)],
     ]
     categories = await collections.get_explore_genres()
-    assert len(categories) == 20
+    assert len(categories) == 30
     assert categories[0].tag == "hip-hop"
-    assert len({category.key for category in categories}) == 20
+    assert len({category.key for category in categories}) == 30
+    recipes = await collections.get_playlist_specs("global_genre_playlists")
+    assert [recipe.tag for recipe in recipes] == [category.tag for category in categories]
     assert await collections.get_explore_genres() == categories
     collections.discovery.get_seeds.assert_not_awaited()
     collections.provider.api.get_items.assert_awaited_once_with("chart.getTopTags", limit=50)

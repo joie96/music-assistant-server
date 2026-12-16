@@ -5,7 +5,7 @@ import json
 import logging
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from music_assistant_models.background_task import TaskSchedule
@@ -22,6 +22,7 @@ from music_assistant_models.media_items import (
     Playlist,
     ProviderMapping,
     RecommendationFolder,
+    SearchResults,
     Track,
     UniqueList,
 )
@@ -55,7 +56,10 @@ from music_assistant.providers.lastfm_recommendations_enhanced.catalog import (
     PlaylistSpec,
     genre_for_tag,
 )
-from music_assistant.providers.lastfm_recommendations_enhanced.collections import LastFMCollections
+from music_assistant.providers.lastfm_recommendations_enhanced.collections import (
+    SEASONAL_PLAYLIST_FOLDER,
+    LastFMCollections,
+)
 from music_assistant.providers.lastfm_recommendations_enhanced.constants import (
     CONF_RECOMMENDATION_USER_ID,
     REFRESH_TASK_ID,
@@ -88,6 +92,7 @@ def provider(tmp_path: Path) -> LastFMRecommendationsEnhancedProvider:
     mass.cache.get = AsyncMock(return_value=None)
     mass.cache.set = AsyncMock()
     mass.music.providers = []
+    mass.music.get_unique_providers.return_value = []
     controller = mass.music.get_controller.return_value
     controller.db_table = "tracks"
     controller.get_library_items_by_query = AsyncMock(return_value=[])
@@ -173,6 +178,52 @@ async def test_folder_listing_is_lightweight_and_translatable(
     provider.mass.http_session.get.assert_not_called()
 
 
+async def test_seasonal_folder_combines_six_mixes_with_first_native_hits(
+    provider: LastFMRecommendationsEnhancedProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep six native playlist identities out of the virtual playback snapshot."""
+    recipes = [PlaylistSpec("mix-0", "Weihnachten", tag="weihnachten")] + [
+        PlaylistSpec(f"mix-{rank}", f"Tag {rank}", tag=f"tag {rank}") for rank in range(1, 6)
+    ]
+    native = [
+        Playlist(
+            item_id=str(rank),
+            provider="music--1",
+            name=f"Native {rank}",
+            provider_mappings={
+                ProviderMapping(
+                    item_id=str(rank), provider_domain="music", provider_instance="music--1"
+                )
+            },
+        )
+        for rank in range(7)
+    ]
+    track = Track(item_id="track", provider="music--1", name="Track", provider_mappings=set())
+    collections = Mock(spec=LastFMCollections)
+    collections.get_playlist_specs = AsyncMock(return_value=recipes)
+    collections.get_playlist_tracks = AsyncMock(return_value=[track])
+    provider.mass.music.get_unique_providers.return_value = ["music--1"]
+    search = AsyncMock(
+        side_effect=[SearchResults(playlists=UniqueList([item, native[-1]])) for item in native[:6]]
+    )
+    provider.mass.music.search = search
+    cover = AsyncMock()
+    monkeypatch.setattr(provider, "_set_playlist_cover", cover)
+    snapshot: dict[str, tuple[Playlist, list[Track]]] = {}
+
+    folder = await provider._build_seasonal_folder(collections, snapshot)
+
+    assert folder.item_id == SEASONAL_PLAYLIST_FOLDER
+    assert folder.items == [*(playlist for playlist, _tracks in snapshot.values()), *native[:6]]
+    assert list(snapshot) == [recipe.item_id for recipe in recipes]
+    assert search.await_count == cover.await_count == 6
+    assert all(call.kwargs == {"season_seed": "weihnachten"} for call in cover.await_args_list)
+    assert all(
+        call.kwargs == {"media_types": [MediaType.PLAYLIST], "limit": 1, "providers": ["music--1"]}
+        for call in search.await_args_list
+    )
+
+
 @pytest.mark.parametrize("locale", ["en_US", "de_DE", "de-DE", "fr_FR"])
 async def test_folder_catalogs_and_localized_serialization(
     provider: LastFMRecommendationsEnhancedProvider,
@@ -186,7 +237,7 @@ async def test_folder_catalogs_and_localized_serialization(
     german = json.loads((directory / "de.json").read_text(encoding="utf-8"))["media"][
         "recommendations"
     ]
-    assert len(source) == 22
+    assert len(source) == 23
     assert source.keys() == german.keys()
     catalog = german if locale.startswith("de") else source
     provider.mass.metadata.locale = locale
@@ -506,6 +557,9 @@ async def test_refresh_info_logs_only_folder_start_and_completed_summary(
     fails: bool,
 ) -> None:
     """Folder completion follows track resolution; failed folders have no success summary."""
+    monkeypatch.setattr(
+        LastFMCollections, "get_seasonal_playlist_specs", AsyncMock(return_value=[])
+    )
     provider.mass.webserver.auth.get_user = AsyncMock(
         return_value=Mock(user_id="DEBUG", enabled=True)
     )
@@ -577,6 +631,9 @@ async def test_refresh_changes_random_selection_but_opening_keeps_the_generation
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Only a completed refresh replaces a random selection; reads never generate candidates."""
+    monkeypatch.setattr(
+        LastFMCollections, "get_seasonal_playlist_specs", AsyncMock(return_value=[])
+    )
     provider.mass.webserver.auth.get_user = AsyncMock(
         return_value=Mock(user_id="DEBUG", enabled=True)
     )
@@ -750,12 +807,9 @@ async def test_refresh_uses_selected_user_and_restores_request_context(
 @pytest.mark.parametrize(
     ("folder_id", "name", "left_title", "right_title"),
     [
-        ("user_genre_playlists_monthly", "Jazz", "Genre", "Jazz"),
-        ("global_genre_playlists", "Rock", "Genre", "Rock"),
-        ("user_artist_playlists_monthly", "Featuring Radiohead", "Feat.", "Radiohead"),
-        ("global_artist_radio_playlists", "Featuring Radiohead", "Feat.", "Radiohead"),
-        ("global_mood_playlists", "Party", "Mood", "Party"),
-        ("global_decade_playlists", "1980s", "Decade", "1980s"),
+        ("user_genre_playlists_monthly", "Jazz", "Jazz", ""),
+        ("global_genre_playlists", "Rock", "Rock", ""),
+        ("global_decade_playlists", "1980s", "1980s", ""),
     ],
 )
 async def test_playlist_cover_titles_and_cached_image_reads(
@@ -791,13 +845,67 @@ async def test_playlist_cover_titles_and_cached_image_reads(
     provider.mass.statistics.get_top_items.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "folder_id", ["user_artist_playlists_monthly", "global_artist_radio_playlists"]
+)
+async def test_featuring_cover_uses_ranked_genre_and_artists_not_track_artwork(
+    provider: LastFMRecommendationsEnhancedProvider, monkeypatch: pytest.MonkeyPatch, folder_id: str
+) -> None:
+    """Keep the lead first even when similar artists appear earlier in the tracks."""
+    playlist = Playlist(
+        item_id="featuring",
+        provider=provider.instance_id,
+        name="Featuring Radiohead",
+        provider_mappings=set(),
+    )
+    provider.api = Mock(
+        get_items=AsyncMock(return_value=[LastFMItem("seen live"), LastFMItem("indie rock")])
+    )
+    tracks = []
+    for name in ("Muse", "MUSE", "Blur", "Other", "Radiohead"):
+        track = track_with_cover(name, "track.png")
+        artist = Artist(item_id=name, provider="library", name=name, provider_mappings=set())
+        artist.metadata.images = UniqueList(
+            [MediaItemImage(type=ImageType.THUMB, path=f"{name}.png", provider="source--1")]
+        )
+        if name == "Blur":
+            track.artists = UniqueList([ItemMapping.from_item(artist)])
+            provider.mass.music.get_item_by_uri = AsyncMock(return_value=artist)
+        else:
+            track.artists = UniqueList([artist])
+        tracks.append(track)
+    fetch = AsyncMock(side_effect=[b"lead", b"support-one", b"support-two"])
+    render = Mock(return_value=b"cover")
+    monkeypatch.setattr(provider_module, "get_image_thumb", fetch)
+    monkeypatch.setattr(provider_module, "build_multiple_circles_with_motifs_cover_png", render)
+
+    await provider._set_playlist_cover(playlist, tracks, folder_id)
+
+    provider.api.get_items.assert_awaited_once_with(
+        "artist.getTopTags", {"artist": "Radiohead"}, limit=50
+    )
+    provider.mass.music.get_item_by_uri.assert_awaited_once_with(tracks[2].artists[0].uri)
+    assert [call.args[1] for call in fetch.await_args_list] == [
+        "Radiohead.png",
+        "Muse.png",
+        "Blur.png",
+    ]
+    portraits = (b"lead", b"support-one", b"support-two")
+    assert render.call_args_list == [
+        call("Indie Rock", portraits, genre_tag="indie rock", motif_seed="radiohead"),
+        call("Indie Rock", portraits, genre_tag="indie rock", motif_seed="radiohead", is_dark=True),
+    ]
+    assert playlist.image is not None
+    assert await provider.resolve_image(playlist.image.path) == b"cover"
+
+
 @pytest.mark.parametrize("locale", ["en_US", "de_DE", "de-DE", "fr_FR"])
-async def test_mood_playlist_names_are_localized_but_covers_remain_english(
+async def test_mood_playlist_names_are_localized_but_covers_are_language_independent(
     provider: LastFMRecommendationsEnhancedProvider,
     monkeypatch: pytest.MonkeyPatch,
     locale: str,
 ) -> None:
-    """Translate all mood names without changing IDs, English artwork or cached reads."""
+    """Translate mood names without changing IDs or the server-rendered pictograms."""
     directory = Path(provider_module.__file__).parent / "translations"
     english = json.loads((directory / "en.json").read_text(encoding="utf-8"))["media"][
         "mood_playlists"
@@ -810,22 +918,39 @@ async def test_mood_playlist_names_are_localized_but_covers_remain_english(
     playlists = await provider._build_recommendation_items("global_mood_playlists")
     catalog = german if locale.startswith("de") else english
     assert len(playlists) == 10
-    renderer = Mock(wraps=build_split_cover_png)
-    monkeypatch.setattr(provider_module, "build_split_cover_png", renderer)
+    renderer = Mock(wraps=provider_module.build_mood_cover_png)
+    monkeypatch.setattr(provider_module, "build_mood_cover_png", renderer)
+    image_paths = set()
     for playlist, mood in zip(playlists, MOODS, strict=True):
         assert isinstance(playlist, Playlist)
         assert playlist.item_id == f"global_mood_playlist_{mood.key}"
         assert playlist.name == playlist.to_dict()["name"] == catalog[mood.key]["name"]
         assert english[mood.key]["name"] == mood.name
         await provider._set_playlist_cover(playlist, [], "global_mood_playlists")
-        renderer.assert_called_with("Mood", [], mood.name)
+        assert renderer.call_args_list[-2:] == [call(mood.key), call(mood.key, is_dark=True)]
         assert playlist.image is not None
+        assert playlist.image.path.startswith("theme-v1-")
+        image_paths.add(playlist.image.path)
         provider._resolved_virtual_playlists[playlist.item_id] = (playlist, [])
         with user_auth_context(Mock(user_id="DEBUG")):
             assert (await provider.get_playlist(playlist.item_id)).name == catalog[mood.key]["name"]
-            assert await provider.resolve_image(playlist.image.path) == build_split_cover_png(
-                "Mood", [], mood.name
-            )
+            payload = await provider.resolve_image(playlist.image.path)
+            dark_path = playlist.image.path.removesuffix(".png") + "-dark.png"
+            assert [image.path for image in playlist.metadata.images] == [
+                playlist.image.path,
+                dark_path,
+            ]
+            await provider._remove_obsolete_covers({playlist.image.path, dark_path})
+            dark_payload = await provider.resolve_image(dark_path)
+            with Image.open(BytesIO(payload)) as cover, Image.open(BytesIO(dark_payload)) as dark:
+                assert cover.format == "PNG"
+                assert cover.size == (1200, 1200)
+                assert cover.getpixel((260, 260)) == cover.getpixel((0, 0))
+                assert len(cover.getcolors(maxcolors=2) or []) == 2
+                assert dark.size == cover.size
+                assert dark.getpixel((0, 0)) != cover.getpixel((0, 0))
+                assert len(dark.getcolors(maxcolors=2) or []) == 2
+    assert len(image_paths) == len(MOODS)
     assert not provider.mass.translations.mock_calls
     provider.mass.statistics.get_top_items.assert_not_awaited()
     provider.mass.http_session.get.assert_not_called()
@@ -889,7 +1014,7 @@ async def test_cover_uses_four_distinct_successful_images_and_preserves_original
     assert [track.image for track in tracks] == original_images
     assert playlist.image is not None
     payload = await provider.resolve_image(playlist.image.path)
-    assert payload == build_split_cover_png("Genre", images, "Jazz")
+    assert payload == build_split_cover_png("Jazz", images, "")
     provider.mass.http_session.get.assert_not_called()
 
 
@@ -910,7 +1035,7 @@ async def test_failed_artwork_attempts_are_bounded_and_generate_placeholders(
     assert fetch.await_count == 8
     assert playlist.image is not None
     assert await provider.resolve_image(playlist.image.path) == build_split_cover_png(
-        "Genre", [], "Jazz"
+        "Jazz", [], ""
     )
 
 
@@ -1020,6 +1145,9 @@ async def test_refresh_publishes_prepared_genre_playlists_without_fetching_track
     provider: LastFMRecommendationsEnhancedProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Publish only completed genre selections and reuse their already prepared tracks."""
+    monkeypatch.setattr(
+        LastFMCollections, "get_seasonal_playlist_specs", AsyncMock(return_value=[])
+    )
     selected = Mock(user_id="selected-user", enabled=True)
     provider.mass.config.get.return_value[CONF_RECOMMENDATION_USER_ID] = selected.user_id
     provider.mass.webserver.auth.get_user = AsyncMock(return_value=selected)
@@ -1131,7 +1259,7 @@ async def test_refresh_builds_dynamic_genres_from_unmapped_streaming_artist(
     )
     assert (
         sum(call.args[0] == "artist.getTopTags" for call in provider.api.get_items.await_args_list)
-        == 1
+        == 2
     )
     tags = [genre_for_tag("Shoegaze"), genre_for_tag("Dream Pop")]
     for category in tags:

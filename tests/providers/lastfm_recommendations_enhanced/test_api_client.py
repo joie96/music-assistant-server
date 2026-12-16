@@ -24,7 +24,9 @@ from music_assistant.providers.lastfm_recommendations_enhanced.api_client import
 )
 
 
-@pytest.mark.parametrize("method", ITEM_METHODS)
+@pytest.mark.parametrize(
+    "method", [method for method in ITEM_METHODS if method != "tag.getSimilar"]
+)
 @pytest.mark.parametrize("local_limit", [1, 20, 50, 75, 105, 150, 500])
 async def test_all_lastfm_methods_send_fifty_item_request_limit(
     cached_client: tuple[LastFMAPIClient, MagicMock, Mock], method: str, local_limit: int
@@ -41,6 +43,22 @@ async def test_all_lastfm_methods_send_fifty_item_request_limit(
     )
     assert session.get.call_args.kwargs["params"]["limit"] == max(50, min(local_limit, maximum))
     assert "page" not in session.get.call_args.kwargs["params"]
+
+
+async def test_similar_tags_keep_rank_and_only_limit_locally(
+    cached_client: tuple[LastFMAPIClient, MagicMock, Mock],
+) -> None:
+    """Use the documented similar-tags envelope without requesting pagination."""
+    client, session, _cache = cached_client
+    session.get.return_value.__aenter__.return_value.json.return_value = {
+        "similartags": {"tag": [{"name": name} for name in ("Jazz", "Acoustic", "Ambient")]}
+    }
+    items = await client.get_items("tag.getSimilar", {"tag": "christmas"}, limit=2)
+    assert [item.name for item in items] == ["Jazz", "Acoustic"]
+    params = session.get.call_args.kwargs["params"]
+    assert params["tag"] == "christmas"
+    assert "limit" not in params
+    assert "page" not in params
 
 
 def test_client_import_supports_legacy_throttler_constructor(
@@ -411,7 +429,9 @@ async def test_unsupported_method_and_credential_overrides_are_rejected(
     session.get.assert_not_called()
 
 
-@pytest.mark.parametrize("method", list(ITEM_METHODS))
+@pytest.mark.parametrize(
+    "method", [method for method in ITEM_METHODS if method != "tag.getSimilar"]
+)
 async def test_supported_response_envelopes_and_candidate_limit(
     cached_client: tuple[LastFMAPIClient, MagicMock, Mock], method: str
 ) -> None:

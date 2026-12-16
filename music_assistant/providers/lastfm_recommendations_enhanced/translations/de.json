@@ -11,6 +11,10 @@
   },
   "media": {
     "recommendations": {
+      "global_seasonal_playlists": {
+        "name": "Zur Jahreszeit",
+        "subtitle": "Saisonale Mixe und Playlists aus deinen Musikquellen"
+      },
       "user_genre_playlists_monthly": {
         "name": "Deine Genre-Playlists",
         "subtitle": "Mixes inspiriert von deinen Lieblingsgenres"

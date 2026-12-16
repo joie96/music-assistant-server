@@ -41,6 +41,7 @@ ITEM_METHODS: dict[str, tuple[str, str, int]] = {
     "artist.getTopAlbums": ("topalbums", "album", 86400),
     "artist.getTopTracks": ("toptracks", "track", 86400),
     "artist.getTopTags": ("toptags", "tag", 604800),
+    "tag.getSimilar": ("similartags", "tag", 604800),
     "tag.getTopTracks": ("tracks", "track", 86400),
     "tag.getTopArtists": ("topartists", "artist", 86400),
     "tag.getTopAlbums": ("albums", "album", 86400),
@@ -124,7 +125,8 @@ class LastFMAPIClient:
         }.get(method, 50)
         limit = min(max(limit, 1), maximum)
         request_parameters: dict[str, str | int] = dict(parameters or {})
-        request_parameters["limit"] = max(50, limit)
+        if method != "tag.getSimilar":
+            request_parameters["limit"] = max(50, limit)
         data = await self._request(method, request_parameters)
         root, item_key, _ttl = ITEM_METHODS[method]
         rows = data[root].get(item_key, [])

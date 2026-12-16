@@ -1,201 +1,239 @@
 # Last.fm Recommendations Enhanced
 
-Persoenliche Empfehlungen aus Music Assistant (MA) und allgemeine Last.fm-Charts,
-Genre-Auswahlen sowie dynamische Playlists. Die Wiedergabe erfolgt ueber MA;
-Bibliothek, Favoriten und Hoerverlauf werden nicht veraendert.
+Personal recommendations from Music Assistant (MA), plus general Last.fm charts,
+genre selections, and dynamic playlists. Playback is handled by MA; your library,
+favorites, and listening history are not modified.
 
-## Voraussetzungen
+## Requirements
 
-- Den Provider unter Plugins einrichten. Eine bisherige Metadata-Instanz vor dem
-  Wechsel entfernen und anschliessend neu einrichten; es gibt keine automatische Migration.
-- Ein eigener [Last.fm API-Key](https://www.last.fm/api/account/create).
-  Kein mitgelieferter Key, Last.fm-Login, Benutzername oder API-Secret erforderlich.
-- Einen aktivierten MA-Nutzer im Setup auswaehlen. Seine Hoerdaten, Favoriten
-  und verfuegbaren Musikquellen bilden die persoenliche Grundlage; die Reihen
-  sind nur fuer diesen Nutzer sichtbar. Die Nutzerwahl kann durch erneutes
-  Ausfuehren des Setups unter "Music Assistant user for recommendations"
-  (`recommendation_user_id`) geaendert werden.
+- Set up the provider under Plugins. If you have an existing Metadata instance,
+  remove it before setting up the provider again; there is no automatic migration.
+- Your own [Last.fm API key](https://www.last.fm/api/account/create). No key is
+  bundled, and no Last.fm login, username, or API secret is required.
+- Select an enabled MA user during setup. Their listening history, favorites, and
+  available music sources are used for personalization, and only that user can see
+  the personalized rows. To change the user, run setup again and change the
+  "Music Assistant user for recommendations" setting (`recommendation_user_id`).
 
-## Betrieb und Hinweise
+## Operation
 
-- Aufbau 20 Sekunden nach dem Start, danach alle 24 Stunden im Hintergrund.
-  Abrufe liefern den letzten vollstaendigen Stand; bis zum ersten Aufbau ist
-  die Liste leer. Bei Fehlern bleibt der vorherige Stand erhalten.
-  Unvollstaendige Aufloesungen werden fruehestens nach 5 Minuten erneut versucht.
-  Zufallsauswahlen entstehen nur beim Aufbau oder Refresh, nicht beim Oeffnen.
-- Nur ueber die sichtbaren MA-Musikquellen aufloesbare Medien werden ausgegeben.
-  Begrenzte Kandidatenlisten, Verfuegbarkeit und Filter koennen zu kuerzeren
-  oder leeren Reihen fuehren; es gibt keine Katalogdurchlaeufe.
-- Die Aufloesung nutzt zuerst passende Cache- oder MusicBrainz-/Bibliothekstreffer.
-  Danach werden verfuegbare Musikquellen mit Suchfunktion in der von MA gelieferten
-  Reihenfolge durchsucht, einschliesslich lokaler Provider. Der erste passende
-  Treffer beendet die Suche; es gibt keine gleichmaessige Verteilung auf Quellen.
-- Alle Instanzen teilen ein Limit von 5 Last.fm-Anfragen pro Sekunde.
-  Bei Rate Limits gilt ein gemeinsamer Cooldown von mindestens 60 Sekunden;
-  ein laengeres `Retry-After` hat Vorrang, auch bei Wiederholungen.
-- Playlists sind dynamisch und nicht editierbar. Sie werden nicht als dauerhafte
-  MA-Playlists angelegt; Links koennen bei geaendertem Profil ungueltig werden.
+- Recommendations are built 20 seconds after startup and then refreshed in the
+  background every 24 hours. Requests return the last complete result; lists are
+  empty until the first build. Errors leave the previous result intact. Incomplete
+  media lookups are retried no sooner than 5 minutes later. Random selections are
+  made only during a build or refresh, not when you open a list.
+- Results include only media that can be resolved through visible MA music sources.
+  Bounded candidate lists, availability, and filters may leave rows short or empty.
+  The provider does not scan catalogs.
+- Media lookup first uses matching cache entries or MusicBrainz/library matches.
+  It then searches available sources that support search, including local providers,
+  in the order MA returns them. The first matching result ends the search; results
+  are not distributed evenly across sources.
+- All instances share a limit of 5 Last.fm requests per second. Rate limits trigger
+  a shared cooldown of at least 60 seconds. A longer `Retry-After` takes precedence,
+  including on retries.
+- Playlists are dynamic and cannot be edited. They are not saved as permanent MA
+  playlists, and their links may become invalid if the profile changes.
 
-Es gelten die [Last.fm-API-Nutzungsbedingungen](https://www.last.fm/api/tos).
-Last.fm liefert keine Streamingrechte; Audio stammt aus den MA-Musikquellen.
+The [Last.fm API Terms of Service](https://www.last.fm/api/tos) apply.
+Last.fm does not grant streaming rights; audio comes from MA music sources.
 
-## Uebersetzungen
+## Translations
 
-Alle Sprachtexte dieses Providers werden ausschliesslich hier gepflegt:
+All translations for this provider are maintained in these local files:
 
-- [translations/en.json](translations/en.json): englische Grundsprache und Fallback.
-- [translations/de.json](translations/de.json): deutsche Uebersetzungen.
+- [translations/en.json](translations/en.json): English source text and fallback.
+- [translations/de.json](translations/de.json): German translations.
 
-Der Provider liest diese Dateien selbst beim Aufbau der Folder und Mood-Playlists
-und uebersetzt deren Namen. Massgeblich ist die
-bevorzugte Sprache in den Metadata-Einstellungen des Servers, nicht die Sprache
-des einzelnen Clients. Eine Sprachaenderung gilt beim naechsten Refresh.
-Fuer Docker genuegt der Mount des gesamten Provider-Ordners; Server-Code und zentrale
-Sprachdateien muessen nicht angepasst werden. Die Provider-Sprach-API neuerer Server
-wird nicht benoetigt, sodass dies auch mit 2.11 Beta 7 funktioniert.
-Weitere Sprachen verwenden dieselbe verschachtelte JSON-Struktur in
-`translations/<sprache>.json`; fehlende Texte fallen auf Englisch zurueck.
-Die lokalen Dateien werden nicht in den zentralen englischen Gesamtkatalog aufgenommen.
-Die Texte auf generierten Cover-Bildern bleiben unabhaengig von der UI-Sprache englisch,
-einschliesslich der Mood-Namen und des Schriftzugs `Mood`.
+The provider reads these files directly when building folders and mood playlists
+and uses them to translate their names. It uses the preferred language in the
+server's Metadata settings, not the language of each client. Language changes
+take effect on the next refresh.
+For Docker, mount the entire provider directory. No changes to server code or
+central translation files are needed. This also works with 2.11 Beta 7 because
+it does not require the provider translation API from newer server versions.
+Additional languages use the same nested JSON structure in
+`translations/<language>.json`; missing entries fall back to English.
+The local files are not included in the central English translation catalog.
+Mood mixes use server-rendered, text-free pictograms with a distinct color pair
+for each mood. Their covers are independent of the UI language and track artwork.
+The bundled font is a 23-glyph subset of [Google Material Symbols Outlined](https://github.com/google/material-design-icons)
+(Copyright 2026 Google LLC, Apache License 2.0), extracted with fontTools from
+`material_symbols_icons` 4.2960.0. The contours and variation data are unchanged.
+The renderer uses the former Mashin settings: `FILL=1`, `wght=400`, `opsz=48`,
+and `GRAD=0`. The Apache 2.0 license is included in the repository's `LICENSE`.
+Featuring mixes use the lead artist's highest-ranked Last.fm genre tag as the
+cover heading, or the artist's name if no genre is available. A circular lead
+portrait rises slightly above two smaller circular portraits of other artists
+in the mix. All three are cropped at the bottom edge.
+Three Material Symbols of different sizes sit between the heading and portraits.
+Genre families use Bolt (metal and rock), Mode Heat (hip-hop and rap), Nightlife
+(jazz), Album (blues), Favorite (R&B, soul and funk), Piano (classical), Cloud
+(ambient), Graphic EQ (electronic), or Radio (pop). Reggae, folk, dream pop,
+related genres, and unknown tags use a seeded choice of Music Note or Music Note 2.
+Missing portraits keep their slots rather than showing track or album artwork.
+Mood, seasonal, featuring, and artist radio covers publish two thumbnails.
+The first is the light/default cover (`theme-v1-<hash>.png`); the matching
+`theme-v1-<hash>-dark.png` uses the same layout and preserves portrait colors.
+Mashin selects the thumbnail for its active theme through the standard image
+proxy. Other clients can continue using the first thumbnail. Both files are
+generated on recommendation refresh and retained together.
+Seasonal tag mixes scatter motifs of different sizes around a round artist
+portrait cropped by the lower edge when artwork is available. Christmas uses
+stars and winter uses snowflakes. The other seasons use Material Symbols:
+Celebration for New Year, Local Florist for spring, Sunny for summer, Air for
+autumn, and Star Shine for Halloween.
 
-## Folder und Herleitung
+## Folders and Selection Logic
 
-MA-`week` umfasst die letzten 7 Tage, MA-`month` die letzten 30 Tage ab dem
-Hintergrundaufbau, keine Kalenderperioden. MA-Tracks und MA-Kuenstler umfassen
-auch Medienidentitaeten von Streaming-Anbietern. Ihre Hoerdaten und Favoriten
-stammen aus MA; Tags und Listenraenge aus Last.fm, wie in der Tabelle angegeben.
-Rotationsausschluss entfernt Identitaeten aus bis zu 500 MA-Monats-Top-Items.
+MA's `week` covers the last 7 days and `month` covers the last 30 days, counted
+back from the background build rather than by calendar period. MA tracks and
+artists include media identities from streaming providers. Listening history and
+favorites come from MA; tags and rankings come from Last.fm, as noted in the
+table. Excluding current rotation removes identities from up to 500 of MA's
+top items for the month.
 
-**MA-Seedgewichtung:** Der Hoerscore der MA-Tracks bzw. MA-Kuenstler ist
-`MA-Monats-Plays + 2 * MA-Wochen-Plays + 0.1 * MA-Allzeit-Plays`.
-Die Scores werden durch den hoechsten Score der Auswahl auf 0 bis 1 normalisiert;
-bei Maximum 0 bleiben sie 0. Danach kommen fuer MA-Favoriten 0.2 hinzu.
-MA-Favoriten ohne Plays erhalten damit 0.2; der MA-Seedscore kann 1.2 erreichen.
-Nur verfuegbare, eindeutige MA-Medien werden als Seeds verwendet.
+**MA seed weighting:** The listening score for an MA track or artist is
+`MA monthly plays + 2 * MA weekly plays + 0.1 * MA all-time plays`.
+Scores are divided by the highest score in the selection to normalize them to 0
+through 1. If the maximum is 0, they stay at 0. MA favorites then receive a bonus
+of 0.2. An unplayed MA favorite therefore scores 0.2, and an MA seed score can
+reach 1.2. Only available, distinct MA media items are used as seeds.
 
-**MA-Track-Seeds** kombinieren MA-Top-Tracks aus `month`, `week` und `all_time`
-mit MA-Track-Favoriten. Die MA-Seedgewichtung bestimmt die Reihenfolge.
-**MA-Kuenstler-Seeds** entstehen entsprechend aus MA-Top-Kuenstlern und
-MA-Kuenstler-Favoriten. Die Anzahl der verwendeten Seeds steht je Sammlung
-in der Tabelle.
+**MA track seeds** combine top MA tracks from `month`, `week`, and `all_time`
+with favorite MA tracks. MA seed weighting determines their order.
+**MA artist seeds** are built the same way from top and favorite MA artists.
+The table gives the number of seeds used for each collection.
 
-**Seed-Wiederholungen:** In den Ergebnissen seedbasierter Empfehlungen duerfen MA-Seed-Medien
-hoechstens 20% des jeweiligen Ergebnismaximums belegen, unabhaengig von der
-tatsaechlichen Listenlaenge. Auch kuerzlich gehoerte Medien bleiben zulaessig.
-Nur dieselben Medien zaehlen, nicht andere Tracks oder Alben eines Kuenstler-Seeds.
+**Seed repeats:** MA seed items can occupy at most 20% of the result limit for
+seed-based recommendations, regardless of the actual list length. Recently played
+media are still eligible. Only the exact seed items count toward this cap, not
+other tracks or albums by a seed artist.
 
-**Last.fm-Aehnlichkeitsgewichtung:** In Empfehlungen erhaelt ein Last.fm-Treffer
-`MA-Seedscore * Last.fm-match`. Artist-Matches werden direkt verwendet;
-Track-Matches werden je Antwort auf deren staerksten gueltigen Match normalisiert,
-damit unterschiedliche Last.fm-Skalen das MA-Seedgewicht nicht ueberlagern.
-Bei ausschliesslich 0 bleiben die Matches 0. Fuer fehlende oder ungueltige Matches
-ersetzt `1 / Last.fm-Listenrang` den Match, nicht aber fuer einen gueltigen Match 0.
-Beitraege gleicher Treffer werden addiert,
-die fertigen Summen normalisiert und absteigend sortiert. Der geerbte
-MA-Favoritenbonus wird nicht erneut addiert.
+**Last.fm similarity weighting:** Each Last.fm recommendation candidate receives
+`MA seed score * Last.fm match`. Artist matches are used as returned. Track matches
+are normalized against the strongest valid match in each response so that different
+Last.fm scales do not outweigh MA seed weighting. If all matches are 0, they stay
+at 0. Missing or invalid matches fall back to `1 / Last.fm list rank`, but a valid
+match of 0 is kept. Contributions for the same candidate are added together, then
+the totals are normalized and sorted in descending order. The inherited MA favorite
+bonus is not added again.
 
-**Zufallsauswahl ohne Quoten:** Bei Empfehlungs- und Entdeckungslisten bilden die
-besten `min(3 * Ergebnismaximum, vorhandene Kandidaten)` nach der jeweiligen
-Gewichtung den Auswahlpool. Diesen zufaellig mischen und bis zum Ergebnismaximum
-aufloesen. Charts und MA-Meistgehoert-Reihen behalten dagegen ihre Rangfolge.
-Bei Rediscovery erst den Monats-Ausschluss anwenden, dann bis zu 50 Tracks zufaellig
-aus den besten 150 verbleibenden historischen Tracks auswaehlen.
-Die vorbereitete Auswahl bleibt bis zum naechsten erfolgreichen Aufbau unveraendert;
-Zufall reduziert Wiederholungen, garantiert aber keine anderen Ergebnisse.
+**Random selection without quotas:** Recommendation and discovery lists take
+the top `min(3 * result limit, available candidates)` after weighting to form the
+selection pool. The pool is shuffled and candidates are resolved up to the result
+limit. Charts and MA most-played rows keep their rankings. Rediscovery first
+excludes the month's top items, then randomly selects up to 50 tracks from the
+top 150 remaining historical tracks. Selections stay the same until the next
+successful build. Randomization reduces repeats but does not guarantee different results.
 
-**Persoenliche Kuenstler-Playlists:** Die MA-Seedgewichtung bestimmt die Playlist-Auswahl.
-Innerhalb jeder Playlist bestimmen gueltige Last.fm-`match`-Scores die Beitraege;
-der Seed selbst erhaelt Score 1. Eindeutige Kuenstler absteigend nach Score bearbeiten,
-ohne zusaetzliche Kuenstlergrenze. Die Trackquote ist
-`ceil(50 * Kuenstlerscore / Summe der Kuenstlerscores)` ohne Mindestquote.
-Erst fuer den aktuellen Kuenstler dessen Last.fm-Top-Tracks abrufen, die besten
-`min(3 * Trackquote, 25)` zufaellig mischen und bis zur Quote auf MA-Quellen aufloesen.
-Danach erst den naechsten Kuenstler abfragen; bei 50 Tracks sofort stoppen.
-Positive Quoten sind Obergrenzen, keine reservierten Plaetze.
-Score 0 ergibt Quote 0. Solche Kuenstler erst nach den positiven Quellen zum
-Auffuellen freier Plaetze nutzen, mit der Restkapazitaet statt einer Mindestquote.
-Der Auffuellpool ist `min(3 * Restkapazitaet, 25)`; im Log steht `fallback=True`.
-Der Auswahlpool begrenzt den Beitrag eines Kuenstlers auf hoechstens 25 Tracks.
-Die fertige Playlist nochmals zufaellig mischen. Kein eigener MA-Track-Favoritenbonus.
+**Personal artist playlists:** MA seed weighting determines which playlists to
+build. Within each playlist, valid Last.fm `match` scores determine contributions;
+the seed itself receives a score of 1. Distinct artists are processed in descending
+score order, with no additional artist limit. The track quota is
+`ceil(50 * artist score / sum of artist scores)`, with no minimum quota.
+For each artist, fetch their Last.fm top tracks, shuffle the top
+`min(3 * track quota, 25)`, and resolve tracks through MA sources up to the quota
+before querying the next artist. Stop as soon as the playlist reaches 50 tracks.
+Positive quotas are caps, not reserved slots. A score of 0 gives a quota of 0.
+Artists with zero quotas are used only after artists with positive quotas, to fill
+any remaining slots using the remaining capacity instead of a minimum quota. The
+fallback pool is `min(3 * remaining capacity, 25)` and the log shows `fallback=True`.
+The pool limits any artist's contribution to 25 tracks. The finished playlist is
+shuffled again. There is no separate bonus for MA favorite tracks.
 
-**Globale Kuenstler-Radios:** Der Chart-Ausgangskuenstler erhaelt Score 1;
-hoechstens 2 eindeutige Nachbarn werden nach Last.fm-Match ausgewaehlt.
-Fuer fehlende Matches gilt der Listenrang-Ersatz. Erst nach dieser Auswahl
-Trackquoten aus der Summe der ausgewaehlten Scores berechnen. Zufallsauswahl,
-sequenzielle Aufloesung und abschliessendes Mischen wie bei den persoenlichen
-Kuenstler-Playlists; keine zusaetzlichen Kuenstler-Abfragen.
+**Global artist radios:** The seed artist from the charts receives a score of 1.
+Up to 2 distinct similar artists are selected by Last.fm match, using the list-rank
+fallback for missing matches. Track quotas are calculated only after this selection,
+using the sum of the selected scores. Random selection, sequential media lookup,
+and the final shuffle work as in personal artist playlists, with no queries for
+additional artists.
 
-**Persoenliches Genreprofil:** MA-Kuenstler-Seeds liefern Last.fm-Tags aus
-`artist.getTopTags`, aus denen bereinigte Genres ausgewaehlt werden.
-Last.fm-counts oder ersatzweise `1 / Last.fm-Tagrang` bestimmen die Taggewichte.
-Diese werden je Kuenstler auf Genreanteile mit Summe 1 verteilt und mit dessen
-MA-Seedscore multipliziert. Beitraege je Genre addieren und normalisieren;
-die staerksten Genres bestimmen die persoenlichen Genre-Reihen und Playlists.
+**Personal genre profile:** Last.fm tags for MA artist seeds come from
+`artist.getTopTags` and are filtered to select genres. Tag weights come from Last.fm
+counts or fall back to `1 / Last.fm tag rank`. Each artist's genre weights are
+normalized to sum to 1, then multiplied by their MA seed score. Contributions are
+added per genre and normalized. The highest-scoring genres determine the personal
+genre rows and playlists.
 
-**Verwandtes Genreprofil:** Je Ausgangskuenstler den staerksten Last.fm-Nachbarn
-aus `artist.getSimilar` auswaehlen. Er erhaelt `MA-Seedscore * Last.fm-match`
-mit dem beschriebenen Listenrang-Ersatz. Seine Last.fm-Tags werden wie im
-persoenlichen Genreprofil gewichtet. Hauptprofil-Genres entfallen;
-die staerksten verbleibenden Genres werden ausgewaehlt.
+**Related genre profile:** For each seed artist, select the closest Last.fm match
+from `artist.getSimilar`. That artist receives `MA seed score * Last.fm match`,
+using the list-rank fallback described above. Their Last.fm tags are weighted as
+in the personal genre profile. Genres from the main profile are excluded and the
+highest-scoring remaining genres are selected.
 
-**Persoenliche Album-Auswahl:** MA-Kuenstler-Seeds inklusive MA-Kuenstler-Favoriten
-liefern Last.fm-Nachbarn aus `artist.getSimilar`. Jeder Seed erhaelt fuer sich selbst
-Match 1; Nachbarn erhalten den Last.fm-Match mit dem beschriebenen Listenrang-Ersatz.
-Je Seed gleiche Kuenstler nur einmal beruecksichtigen und Beitraege aus
-`MA-Seedscore * Match` seeduebergreifend addieren. Alle Kuenstler absteigend nach
-Gesamtscore bearbeiten, ohne Begrenzung auf 3 Albumquellen.
-Die Albumquote ist `ceil(Ergebnismaximum * Kuenstlerscore / Summe der Kuenstlerscores)`
-ohne Mindestquote; bei Gesamtscore 0 gilt Quote 0.
-Erst fuer den aktuellen Kuenstler `artist.getTopAlbums` abrufen, dessen beste
-`min(3 * Albumquote, 10)` Alben als Auswahlpool zufaellig mischen und daraus
-bis zur Albumquote eindeutige Alben auf MA-Quellen aufloesen.
-Positive Quoten sind Obergrenzen, keine reservierten Plaetze. Quellen mit Quote 0
-erst nach den positiven Quellen zum Auffuellen nutzen; ihr Pool ist
-`min(3 * Restkapazitaet, 10)` und im Log steht `fallback=True`.
-Ein erschoepfter Pool beendet die Auswahl fuer diesen Kuenstler.
-Bei 35 Alben stoppen; die fertige Auswahl zufaellig mischen.
-Es gibt keine eigenen MA-Album-Seeds, Albumscores oder MA-Album-Favoritenboni.
+**Personal album selection:** MA artist seeds, including favorite MA artists,
+provide similar artists from Last.fm's `artist.getSimilar`. Each seed has a match
+of 1 for itself; similar artists use their Last.fm match with the list-rank fallback
+described above. Count each artist once per seed and add `MA seed score * match`
+contributions across seeds. Process all artists in descending order of total score,
+without limiting the selection to 3 album sources.
+The album quota is `ceil(result limit * artist score / sum of artist scores)`,
+with no minimum quota. If the total score is 0, the quota is 0.
+For each artist, fetch `artist.getTopAlbums`, shuffle their top
+`min(3 * album quota, 10)` albums, and resolve distinct albums through MA sources
+up to the quota before moving to the next artist.
+Positive quotas are caps, not reserved slots. Artists with zero quotas are used to
+fill remaining slots only after artists with positive quotas. Their pool is
+`min(3 * remaining capacity, 10)` and the log shows `fallback=True`.
+When a pool runs out, selection for that artist ends. Stop at 35 albums and
+shuffle the finished selection. There are no separate MA album seeds, album scores,
+or bonuses for MA favorite albums.
 
-**Alben beliebter Kuenstler:** Bis zu 10 staerkste Chart-Kuenstler bilden die Quellen.
-Jeder erhaelt die gleiche Albumquote `ceil(35 / Anzahl der Quellen)`.
-Je Kuenstler die besten `min(3 * Albumquote, 10)` Alben zufaellig mischen und bis
-zur Quote aufloesen; erst danach den naechsten Kuenstler abfragen. Bei 35 Alben stoppen
-und die fertige Auswahl nochmals mischen. Keine persoenlichen Scores oder Favoritenboni.
+**Albums by popular artists:** Up to 10 top-ranked chart artists serve as sources.
+Each receives the same quota, `ceil(35 / number of sources)`. For each artist,
+shuffle the top `min(3 * album quota, 10)` albums and resolve them up to the quota
+before querying the next artist. Stop at 35 albums and shuffle the finished
+selection again. Personal scores and favorite bonuses do not apply.
 
-**Last.fm-Abfragen und Auffuellen:** Last.fm-Abfragen senden `limit=50`, ausser
-Taglisten fuer die groesseren Zufallspools: `tag.getTopTracks` bis zu 150,
-`tag.getTopArtists` bis zu 75 und `tag.getTopAlbums` bis zu 105 Kandidaten.
-Je benoetigter Liste bleibt es bei einer gecachten, gedrosselten Anfrage ohne Paging.
-Lokale Auswahlgrenzen fuer Genres und Ausgangskuenstler bleiben bestehen.
-Kandidaten werden in ihrer vorbereiteten Rangfolge einzeln auf MA-Quellen
-aufgeloest. Fehlende, doppelte oder ausgeschlossene Treffer lassen den naechsten
-Kandidaten nachruecken. Die Aufloesung endet beim Ergebnismaximum oder einem
-erschoepften Kandidatenpool, nicht nach einer festen Anzahl fehlender Treffer.
-Rate Limits und voruebergehende Quellenfehler bleiben vom normalen Nachruecken getrennt.
+**Last.fm requests and filling results:** Last.fm requests use `limit=50`, except
+for tag lists with larger random pools: `tag.getTopTracks` returns up to 150
+candidates, `tag.getTopArtists` up to 75, and `tag.getTopAlbums` up to 105.
+Each needed list uses one cached, rate-limited request with no pagination. Local
+selection limits for genres and seed artists still apply. Candidates are resolved
+one at a time through MA sources in the prepared order. Missing, duplicate, or
+excluded matches are skipped in favor of the next candidate. Resolution stops at
+the result limit or when the pool runs out, not after a fixed number of misses.
+Rate limits and temporary source errors are handled separately from ordinary misses.
 
-| Folder-ID | Titel | Inhalt | Herleitung |
+**Seasonal playlists (`global_seasonal_playlists`):** Up to 12 playlists: six
+dynamic mixes of up to 50 playable tracks and one native provider playlist per
+tag. The server's local date selects the theme at refresh time. New Year
+(December 27 to January 3) takes precedence over Christmas (December 1 to
+January 6); Halloween (October 15 to 31) takes precedence over autumn. Otherwise
+the seed is `spring` (March to May), `summer` (June to August), `autumn`
+(September to November), or `winter` (January to February). A single seed adds
+its top five distinct tags from `tag.getSimilar`. Christmas uses `weihnachten`
+and `christmas` and adds up to two distinct related tags per seed. The provider
+does not paginate these requests. Each mix uses `tag.getTopTracks` and resolves
+tracks through MA. The first playlist search hit for each tag is kept if available
+and not already present. Empty mixes and unavailable or duplicate hits can leave
+the row shorter. Generated mixes use title-cased tag names and star artwork with
+a stable, contrasting color pair for each tag;
+native playlists keep their source identity and artwork.
+
+| Folder ID | Title | Contents | Selection logic |
 | --- | --- | --- | --- |
-| `user_recommendations` | Track-Empfehlungen | Bis zu 50 persoenlich empfohlene Tracks. | Bis zu 15 MA-Track-Seeds inklusive MA-Favoriten; je bis zu 50 Last.fm-Treffer aus `track.getSimilar`, nach Last.fm-Aehnlichkeitsgewichtung sortiert. Eindeutige Kandidaten als Zufallspool vorbereiten und auf MA-Quellen aufloesen. |
-| `user_genre_playlists_monthly` | Deine Genre-Playlists | Bis zu 10 Playlists der staerksten persoenlichen Genres mit je bis zu 50 Tracks. | Bis zu 15 MA-Kuenstler-Seeds mit je maximal 5 bereinigten Last.fm-Genres; staerkste Genres nach Genregewicht auswaehlen. Bis zu 150 Tracks aus `tag.getTopTracks` nach normalisiertem Listenrang plus 0.2 MA-Track-Favoritenbonus als Zufallspool vorbereiten; maximal 10 Tracks pro Kuenstler. |
-| `user_top_artists_monthly` | Deine meistgehoerten Kuenstler | Bis zu 50 Kuenstler im Ranking der letzten 30 Tage. | Nur MA-`statistics/top_items`, `media_type=artist`, `period=month`. Play-Rangfolge erhalten, unverfuegbare und doppelte Identitaeten entfernen; keine Favoritenboni oder Last.fm-Daten. |
-| `user_top_tracks_monthly` | Deine meistgehoerten Tracks | Bis zu 50 Tracks im Ranking der letzten 30 Tage. | Nur MA-`statistics/top_items`, `media_type=track`, `period=month`. Play-Rangfolge erhalten, unverfuegbare und doppelte Identitaeten entfernen; keine Favoritenboni oder Last.fm-Daten. |
-| `user_artist_recommendations` | Kuenstler-Empfehlungen | Bis zu 25 passende, bislang weniger gehoerte Kuenstler. | Bis zu 10 MA-Kuenstler-Seeds inklusive MA-Favoriten; je bis zu 50 Last.fm-Treffer aus `artist.getSimilar`, nach Last.fm-Aehnlichkeitsgewichtung sortiert. Eindeutige Kandidaten als Zufallspool vorbereiten und auf MA-Quellen aufloesen. |
-| `user_artist_playlists_monthly` | Deine Kuenstler-Playlists | Bis zu 10 dynamische Kuenstler-Playlists mit je bis zu 50 Tracks, etwa Featuring Radiohead. | Bis zu 10 MA-Kuenstler-Seeds inklusive MA-Favoriten bestimmen die Playlists. Je Seed bis zu 50 Last.fm-Nachbarn aus `artist.getSimilar`; der Seed selbst erhaelt Score 1, Nachbarn ihren Match-Score. Daraus Trackquoten berechnen. Je benoetigtem Kuenstler bis zu 50 Tracks aus `artist.getTopTracks` abrufen, die besten `min(3 * Trackquote, 25)` zufaellig mischen und bis zur Quote auf MA-Quellen aufloesen; bei 50 Tracks stoppen und die Playlist mischen. |
-| `user_album_recommendations` | Album-Empfehlungen | Bis zu 35 zum persoenlichen Geschmack passende Alben. | Bis zu 10 MA-Kuenstler-Seeds inklusive MA-Favoriten, je bis zu 50 Last.fm-Nachbarn. Kuenstler nach kombiniertem Seed-/Match-Score bearbeiten; je Kuenstler bis zur Albumquote zufaellig aus dessen besten `min(3 * Albumquote, 10)` Alben auswaehlen und auf MA-Quellen aufloesen. |
-| `user_top_albums_monthly` | Deine meistgehoerten Alben | Bis zu 50 Alben im Ranking der letzten 30 Tage. | Nur MA-`statistics/top_items`, `media_type=album`, `period=month`; beruht auf MA-Zuordnungen gehoerter Tracks zu Alben. Play-Rangfolge erhalten; keine Album-Favoritenboni oder Last.fm-Daten. |
-| `user_rediscovery_tracks` | Lange nicht gehoert | Bis zu 50 frueher haeufig gehoerte Tracks ausserhalb der aktuellen Rotation. | Nur MA-`statistics/top_items`, ohne MA-Favoritenbonus oder Last.fm: bis zu 500 MA-Allzeit-Top-Tracks minus bis zu 500 MA-Monats-Top-Tracks nach URI. Bis zu 50 zufaellig aus den besten 150 verbleibenden verfuegbaren historischen Track-Identitaeten waehlen. Bei 500 MA-Monats-Treffern leer. |
-| `user_genre_artists_{genre_key}` | Kuenstler aus deinem Lieblingsgenre: {Genre} | Bis zu 3 Reihen persoenlicher Schwerpunktgenres mit je bis zu 25 Kuenstlern. | Bis zu 15 MA-Kuenstler-Seeds inklusive MA-Favoriten mit je maximal 5 bereinigten Last.fm-Genres; die 3 staerksten Genres nach Genregewicht auswaehlen. Je Genre bis zu 75 Last.fm-Kandidaten aus `tag.getTopArtists`. Bis zu 3 MA-Kuenstler-Seeds erhalten ihren MA-Seedscore, je bis zu 50 Last.fm-Nachbarn aus `artist.getSimilar` die Last.fm-Aehnlichkeitsgewichtung. Beitraege addieren und normalisieren, nur die Genre-Kandidaten danach als Zufallspool vorbereiten; ohne Beitrag Score 0. Genregewicht nicht in den Kuenstlerscore einrechnen. Auf MA-Quellen aufloesen. |
-| `global_top_tracks` | Track-Charts weltweit | Bis zu 50 bestplatzierte Last.fm-Tracks. | Nur Last.fm `chart.getTopTracks`; Last.fm-Reihenfolge erhalten und auf MA-Quellen aufloesen. Keine persoenliche MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `de_top_tracks` | Track-Charts Deutschland | Bis zu 50 bestplatzierte Tracks unter deutschen Last.fm-Hoerern. | Nur Last.fm `geo.getTopTracks`, `country=Germany`; laut Last.fm-API-Dokumentation letzte Woche. Last.fm-Reihenfolge erhalten; keine persoenliche MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `global_top_artists` | Kuenstler-Charts weltweit | Bis zu 25 weltweit beliebte Kuenstler. | Nur Last.fm `chart.getTopArtists`, bis zu 50 Kandidaten; Last.fm-Reihenfolge erhalten. Keine persoenliche MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `de_top_artists` | Kuenstler-Charts Deutschland | Bis zu 25 in Deutschland beliebte Kuenstler. | Nur Last.fm `geo.getTopArtists`, `country=Germany`, bis zu 50 Kandidaten; Last.fm-Reihenfolge erhalten. Keine persoenliche MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `global_popular_artist_albums` | Alben weltweit beliebter Kuenstler | Bis zu 35 Alben, keine Albumcharts. | Bis zu 10 bestplatzierte Last.fm-Kuenstler aus `chart.getTopArtists` bestimmen die Albumquellen. Das Ergebnismaximum gleichmaessig auf die Kuenstler verteilen und zur Albumquote aufrunden. Je Kuenstler bis zu 50 Alben aus `artist.getTopAlbums` abrufen, die besten `min(3 * Albumquote, 10)` zufaellig mischen und bis zur Quote auf MA-Quellen aufloesen; bei 35 Alben stoppen und die Auswahl mischen. Keine persoenliche MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `de_popular_artist_albums` | Alben in Deutschland beliebter Kuenstler | Bis zu 35 Alben anhand des deutschen Kuenstler-Rankings. | Bis zu 10 bestplatzierte Last.fm-Kuenstler aus `geo.getTopArtists` mit `country=Germany` bestimmen die Albumquellen. Das Ergebnismaximum gleichmaessig auf die Kuenstler verteilen und zur Albumquote aufrunden. Je Kuenstler bis zu 50 Alben aus `artist.getTopAlbums` abrufen, die besten `min(3 * Albumquote, 10)` zufaellig mischen und bis zur Quote auf MA-Quellen aufloesen; bei 35 Alben stoppen und die Auswahl mischen. Keine persoenliche MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `global_genre_playlists` | Genre-Playlists entdecken | Bis zu 20 Playlists globaler Explore-Genres und Subgenres mit je bis zu 50 Tracks. | Bereinigte, eindeutige globale Last.fm-Tags aus `chart.getTopTags` auswaehlen; je Tag bis zu 150 Track-Kandidaten aus einer `tag.getTopTracks`-Abfrage als Zufallspool vorbereiten. Eindeutige Kandidaten mischen und bis zu 50 Tracks auf MA-Quellen aufloesen; fehlende Treffer durch weitere Kandidaten ersetzen. Keine Trackgrenze pro Kuenstler, persoenlichen MA-Seeds, MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `global_genre_albums_{genre_key}` | {Genre}: Alben entdecken | Bis zu 3 Reihen globaler Explore-Genres mit je bis zu 35 Alben. | Bis zu 3 bereinigte, eindeutige globale Last.fm-Genres in Rangfolge aus `chart.getTopTags` auswaehlen; je Genre bis zu 105 Last.fm-Alben aus `tag.getTopAlbums` als Zufallspool vorbereiten. Keine persoenlichen MA-Seeds, MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `global_genre_artists_{genre_key}` | {Genre}: Kuenstler entdecken | Bis zu 3 Reihen globaler Explore-Genres mit je bis zu 25 Kuenstlern. | Bis zu 3 bereinigte, eindeutige globale Last.fm-Genres in Rangfolge aus `chart.getTopTags` auswaehlen; je Genre bis zu 75 Last.fm-Kuenstler aus `tag.getTopArtists` als Zufallspool vorbereiten. Keine persoenlichen MA-Seeds, MA-History, MA-Favoritenboni oder Rotationsausschluesse. |
-| `global_artist_radio_playlists` | Kuenstler-Radios | Bis zu 15 Mehrkuenstler-Playlists mit je bis zu 50 Tracks, etwa Featuring Radiohead. | Bis zu 15 bestplatzierte Last.fm-Kuenstler aus `chart.getTopArtists` bestimmen die Playlists. Je Seed bis zu 50 Last.fm-Nachbarn aus `artist.getSimilar`; der Seed selbst erhaelt Score 1, Nachbarn ihren Match-Score. Daraus Trackquoten berechnen. Je benoetigtem Kuenstler bis zu 50 Tracks aus `artist.getTopTracks` abrufen, die besten `min(3 * Trackquote, 25)` zufaellig mischen und bis zur Quote auf MA-Quellen aufloesen; bei 50 Tracks stoppen und die Playlist mischen. Keine persoenlichen MA-Seeds, MA-Favoritenboni oder Rotationsausschluesse. |
-| `global_mood_playlists` | Stimmungs-Playlists | Bis zu 10 Stimmungs-Playlists mit je bis zu 50 Tracks. | Feste Mood-IDs: `relax`, `focus`, `energy`, `melancholy`, `love`, `party`, `happy`, `nostalgic`, `angry`, `epic`; je bis zu 150 Last.fm-Tracks aus `tag.getTopTracks` als Zufallspool vorbereiten; keine Trackgrenze pro Kuenstler. Keine persoenliche MA-History, MA-Favoritenboni, Genreprofil-Auswertung, Audioanalyse oder Deezer-Abfrage. |
-| `global_decade_playlists` | Jahrzehnt-Playlists | Bis zu 5 Jahrzehnt-Playlists mit je bis zu 50 Tracks. | Feste Last.fm-Tags `1980s` bis `2020s`; je bis zu 150 Last.fm-Tracks aus `tag.getTopTracks` als Zufallspool vorbereiten; keine Trackgrenze pro Kuenstler. Keine persoenliche MA-History oder MA-Favoritenboni; Last.fm-Tag-Zugehoerigkeit garantiert kein exaktes Veroeffentlichungsjahr. |
+| `user_recommendations` | Track Recommendations | Up to 50 personalized track recommendations. | Up to 15 MA track seeds, including favorites, each with up to 50 Last.fm matches from `track.getSimilar`, ranked by Last.fm similarity weighting. Form a random selection pool from distinct candidates and resolve tracks through MA sources. |
+| `user_genre_playlists_monthly` | Your Genre Playlists | Up to 15 playlists for your highest-scoring genres, with up to 50 tracks each. | Up to 15 MA artist seeds with up to 5 filtered Last.fm genres each. Select the highest-weighted genres. Build a random selection pool of up to 150 tracks from `tag.getTopTracks`, weighted by normalized list rank plus a 0.2 bonus for MA favorite tracks. Limit each artist to 10 tracks. |
+| `user_top_artists_monthly` | Your Most-Played Artists | Up to 50 artists ranked over the last 30 days. | Only MA's `statistics/top_items`, with `media_type=artist` and `period=month`. Keep the play-count ranking and remove unavailable or duplicate identities. No favorite bonuses or Last.fm data. |
+| `user_top_tracks_monthly` | Your Most-Played Tracks | Up to 50 tracks ranked over the last 30 days. | Only MA's `statistics/top_items`, with `media_type=track` and `period=month`. Keep the play-count ranking and remove unavailable or duplicate identities. No favorite bonuses or Last.fm data. |
+| `user_artist_recommendations` | Artist Recommendations | Up to 25 relevant artists you have listened to less. | Up to 10 MA artist seeds, including favorites, each with up to 50 Last.fm matches from `artist.getSimilar`, ranked by Last.fm similarity weighting. Form a random selection pool from distinct candidates and resolve artists through MA sources. |
+| `user_artist_playlists_monthly` | Your Artist Playlists | Up to 10 dynamic artist playlists with up to 50 tracks each, such as Featuring Radiohead. | Up to 10 MA artist seeds, including favorites, determine the playlists. Each seed has up to 50 similar artists from `artist.getSimilar`. The seed receives a score of 1 and similar artists use their match scores to determine track quotas. For each artist needed, fetch up to 50 tracks from `artist.getTopTracks`, shuffle the top `min(3 * track quota, 25)`, and resolve tracks through MA sources up to the quota. Stop at 50 tracks and shuffle the playlist. |
+| `user_album_recommendations` | Album Recommendations | Up to 35 albums that match your taste. | Up to 10 MA artist seeds, including favorites, each with up to 50 similar artists from Last.fm. Process artists by combined seed and match score. For each artist, randomly select from their top `min(3 * album quota, 10)` albums and resolve them through MA sources up to the quota. |
+| `user_top_albums_monthly` | Your Most-Played Albums | Up to 50 albums ranked over the last 30 days. | Only MA's `statistics/top_items`, with `media_type=album` and `period=month`, based on MA's mapping of played tracks to albums. Keep the play-count ranking. No album favorite bonuses or Last.fm data. |
+| `user_rediscovery_tracks` | Not Played in a While | Up to 50 previously often-played tracks outside your current rotation. | Only MA's `statistics/top_items`, with no MA favorite bonus or Last.fm data. Take up to 500 MA all-time top tracks and exclude up to 500 MA monthly top tracks by URI. Randomly select up to 50 from the top 150 remaining available historical track identities. The row is empty when there are 500 MA monthly results. |
+| `user_genre_artists_{genre_key}` | Artists from Your Favorite Genre: {Genre} | Up to 3 rows for your top genres, with up to 25 artists each. | Use up to 15 MA artist seeds, including favorites, with up to 5 filtered Last.fm genres each. Select the 3 highest-weighted genres and fetch up to 75 candidates per genre from `tag.getTopArtists`. Up to 3 MA artist seeds contribute their MA seed scores, and up to 50 similar artists per seed from `artist.getSimilar` contribute their Last.fm similarity weights. Add and normalize contributions, then form a random pool from genre candidates only. Candidates with no contribution score 0. Do not include genre weight in the artist score. Resolve artists through MA sources. |
+| `global_top_tracks` | Global Track Charts | Up to 50 top-ranked Last.fm tracks. | Only Last.fm's `chart.getTopTracks`. Keep the Last.fm ranking and resolve tracks through MA sources. No personal MA history, favorite bonuses, or current-rotation exclusions. |
+| `de_top_tracks` | Germany Track Charts | Up to 50 top-ranked tracks among Last.fm listeners in Germany. | Only Last.fm's `geo.getTopTracks`, with `country=Germany`, covering the last week according to the Last.fm API documentation. Keep the Last.fm ranking. No personal MA history, favorite bonuses, or current-rotation exclusions. |
+| `global_top_artists` | Global Artist Charts | Up to 25 globally popular artists. | Only Last.fm's `chart.getTopArtists`, with up to 50 candidates. Keep the Last.fm ranking. No personal MA history, favorite bonuses, or current-rotation exclusions. |
+| `de_top_artists` | Germany Artist Charts | Up to 25 popular artists in Germany. | Only Last.fm's `geo.getTopArtists`, with `country=Germany` and up to 50 candidates. Keep the Last.fm ranking. No personal MA history, favorite bonuses, or current-rotation exclusions. |
+| `global_popular_artist_albums` | Albums by Globally Popular Artists | Up to 35 albums, not an album chart. | Up to 10 top-ranked Last.fm artists from `chart.getTopArtists` serve as album sources. Divide the result limit evenly among the artists and round up to get the album quota. Fetch up to 50 albums per artist from `artist.getTopAlbums`, shuffle the top `min(3 * album quota, 10)`, and resolve albums through MA sources up to the quota. Stop at 35 albums and shuffle the selection. No personal MA history, favorite bonuses, or current-rotation exclusions. |
+| `de_popular_artist_albums` | Albums by Popular Artists in Germany | Up to 35 albums based on the German artist ranking. | Up to 10 top-ranked Last.fm artists from `geo.getTopArtists` with `country=Germany` serve as album sources. Divide the result limit evenly among the artists and round up to get the album quota. Fetch up to 50 albums per artist from `artist.getTopAlbums`, shuffle the top `min(3 * album quota, 10)`, and resolve albums through MA sources up to the quota. Stop at 35 albums and shuffle the selection. No personal MA history, favorite bonuses, or current-rotation exclusions. |
+| `global_genre_playlists` | Discover Genre Playlists | Up to 30 playlists for global discovery genres and subgenres, with up to 50 tracks each. | Select distinct, filtered global Last.fm tags from `chart.getTopTags`. Use one `tag.getTopTracks` request per tag to build a random pool of up to 150 track candidates. Shuffle distinct candidates and resolve up to 50 tracks through MA sources, replacing missing matches with more candidates. No per-artist track cap, personal MA seeds, MA history, favorite bonuses, or current-rotation exclusions. |
+| `global_genre_albums_{genre_key}` | {Genre}: Discover Albums | Up to 3 rows for global discovery genres, with up to 35 albums each. | Select up to 3 distinct, filtered global Last.fm genres in `chart.getTopTags` rank order. Build a random pool of up to 105 Last.fm albums per genre from `tag.getTopAlbums`. No personal MA seeds, MA history, favorite bonuses, or current-rotation exclusions. |
+| `global_genre_artists_{genre_key}` | {Genre}: Discover Artists | Up to 3 rows for global discovery genres, with up to 25 artists each. | Select up to 3 distinct, filtered global Last.fm genres in `chart.getTopTags` rank order. Build a random pool of up to 75 Last.fm artists per genre from `tag.getTopArtists`. No personal MA seeds, MA history, favorite bonuses, or current-rotation exclusions. |
+| `global_artist_radio_playlists` | Artist Radios | Up to 15 playlists featuring multiple artists, with up to 50 tracks each, such as Featuring Radiohead. | Up to 15 top-ranked Last.fm artists from `chart.getTopArtists` determine the playlists. Each seed has up to 50 similar artists from `artist.getSimilar`. The seed receives a score of 1 and similar artists use their match scores to determine track quotas. For each artist needed, fetch up to 50 tracks from `artist.getTopTracks`, shuffle the top `min(3 * track quota, 25)`, and resolve tracks through MA sources up to the quota. Stop at 50 tracks and shuffle the playlist. No personal MA seeds, favorite bonuses, or current-rotation exclusions. |
+| `global_mood_playlists` | Mood Playlists | Up to 10 mood playlists with up to 50 tracks each. | Fixed mood IDs: `relax`, `focus`, `energy`, `melancholy`, `love`, `party`, `happy`, `nostalgic`, `angry`, `epic`. Build a random pool of up to 150 Last.fm tracks per mood from `tag.getTopTracks`. No per-artist track cap, personal MA history, favorite bonuses, genre profiling, audio analysis, or Deezer requests. |
+| `global_decade_playlists` | Decade Playlists | Up to 5 decade playlists with up to 50 tracks each. | Fixed Last.fm tags from `1980s` through `2020s`. Build a random pool of up to 150 tracks per tag from `tag.getTopTracks`. No per-artist track cap, personal MA history, or favorite bonuses. Last.fm tags do not guarantee an exact release year. |
 

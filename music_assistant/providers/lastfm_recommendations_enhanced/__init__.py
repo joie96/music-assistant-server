@@ -33,6 +33,7 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import (
+    Artist,
     Playlist,
     ProviderMapping,
     RecommendationFolder,
@@ -57,10 +58,11 @@ from music_assistant.providers.lastfm_recommendations_enhanced.catalog import (
     GENRE_FOLDER_FAMILIES,
     GenreProfile,
     PlaylistSpec,
-    category_for_key,
+    genre_for_tag,
 )
 from music_assistant.providers.lastfm_recommendations_enhanced.collections import (
     PLAYLIST_FAMILIES,
+    SEASONAL_PLAYLIST_FOLDER,
     LastFMCollections,
 )
 from music_assistant.providers.lastfm_recommendations_enhanced.constants import (
@@ -70,6 +72,9 @@ from music_assistant.providers.lastfm_recommendations_enhanced.constants import 
     REFRESH_TASK_ID,
 )
 from music_assistant.providers.lastfm_recommendations_enhanced.cover_art import (
+    build_circle_with_motifs_cover_png,
+    build_mood_cover_png,
+    build_multiple_circles_with_motifs_cover_png,
     build_split_cover_png,
 )
 from music_assistant.providers.lastfm_recommendations_enhanced.recommendations import (
@@ -100,14 +105,8 @@ TOP_ITEMS_FOLDERS: tuple[tuple[str, MediaType, str], ...] = (
     ("user_top_albums_monthly", MediaType.ALBUM, "Your most played albums"),
 )
 TOP_ITEMS_LIMIT = 50
-PLAYLIST_COVER_LABELS = {
-    "user_genre_playlists_monthly": "Genre",
-    "global_genre_playlists": "Genre",
-    "user_artist_playlists_monthly": "Feat.",
-    "global_artist_radio_playlists": "Feat.",
-    "global_mood_playlists": "Mood",
-    "global_decade_playlists": "Decade",
-}
+FEATURING_COVER_FOLDERS = {"user_artist_playlists_monthly", "global_artist_radio_playlists"}
+THEMED_COVER_PREFIX = "theme-v1-"
 
 
 async def setup(
@@ -212,7 +211,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         """Resolve only this instance's published covers, subject to user visibility."""
         if not self._is_visible_to_current_user(allow_internal=True):
             raise MediaNotFoundError("The generated image is not available")
-        if not re.fullmatch(r"[a-f0-9]{64}\.png", path):
+        if not re.fullmatch(r"(?:theme-v1-[a-f0-9]{64}(?:-dark)?|[a-f0-9]{64})\.png", path):
             raise MediaNotFoundError("The generated image is not available")
 
         def read_cover() -> bytes:
@@ -398,8 +397,47 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         self.logger.debug("Last.fm folder build skipped reason=unknown_folder")
         return UniqueList()
 
+    async def _build_seasonal_folder(
+        self,
+        collections: LastFMCollections,
+        playlists: dict[str, tuple[Playlist, list[Track]]],
+    ) -> RecommendationFolder:
+        """Prepare up to six tag mixes and one native playlist hit per tag."""
+        texts = await self._get_media_texts("recommendations")
+        text = texts[SEASONAL_PLAYLIST_FOLDER]
+        folder = RecommendationFolder(
+            item_id=SEASONAL_PLAYLIST_FOLDER,
+            provider=self.instance_id,
+            name=text["name"],
+            subtitle=text["subtitle"],
+        )
+        provider_hits: UniqueList[Playlist] = UniqueList()
+        recipes = await collections.get_playlist_specs(SEASONAL_PLAYLIST_FOLDER)
+        season_seed = (recipes[0].tag or "") if recipes else ""
+        providers = self.mass.music.get_unique_providers()
+        for recipe in recipes:
+            try:
+                tracks = await collections.get_playlist_tracks(recipe.item_id)
+            except MediaNotFoundError:
+                tracks = []
+            if tracks:
+                playlist = self._playlist(recipe)
+                await self._set_playlist_cover(
+                    playlist, tracks, SEASONAL_PLAYLIST_FOLDER, season_seed=season_seed
+                )
+                playlists[recipe.item_id] = (playlist, tracks)
+                folder.items.append(playlist)
+            if providers:
+                results = await self.mass.music.search(
+                    recipe.tag, media_types=[MediaType.PLAYLIST], limit=1, providers=providers
+                )
+                if results.playlists and results.playlists[0].available:
+                    provider_hits.append(results.playlists[0])
+        folder.items.extend(provider_hits)
+        return folder
+
     @with_request_priority(RequestPriority.LOW)
-    async def _refresh_recommendations(self) -> None:
+    async def _refresh_recommendations(self) -> None:  # noqa: PLR0915
         """Rebuild all folders and playlists using the selected MA user's listening data."""
         async with self._refresh_lock:
             if self._is_unloading:
@@ -455,6 +493,9 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
                                     )
                                     await self._set_playlist_cover(item, tracks, folder.item_id)
                                     playlists[item.item_id] = (item, tracks)
+                    seasonal = await self._build_seasonal_folder(collections, playlists)
+                    if seasonal.items:
+                        folders.append(seasonal)
             except MusicAssistantError as err:
                 self.logger.warning(
                     "Last.fm recommendations refresh failed error_type=%s elapsed=%.3fs",
@@ -530,9 +571,68 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         self.logger.debug("Last.fm refresh retry scheduled delay=%.0fs", delay)
 
     async def _set_playlist_cover(
-        self, playlist: Playlist, tracks: list[Track], folder_id: str
+        self, playlist: Playlist, tracks: list[Track], folder_id: str, *, season_seed: str = ""
     ) -> None:
-        """Attach artwork from prepared tracks without querying music catalogues."""
+        """Attach the server cover for a prepared playlist."""
+        dark_payload = None
+        if folder_id == SEASONAL_PLAYLIST_FOLDER:
+            artist = next((artist for track in tracks for artist in track.artists), None)
+            portrait = await self._read_portrait(artist)
+            payload = await asyncio.to_thread(
+                build_circle_with_motifs_cover_png,
+                playlist.name,
+                season_seed=season_seed,
+                portrait=portrait,
+            )
+            dark_payload = await asyncio.to_thread(
+                build_circle_with_motifs_cover_png,
+                playlist.name,
+                season_seed=season_seed,
+                portrait=portrait,
+                is_dark=True,
+            )
+        elif folder_id == "global_mood_playlists":
+            mood_key = playlist.item_id.removeprefix("global_mood_playlist_")
+            payload = await asyncio.to_thread(build_mood_cover_png, mood_key)
+            dark_payload = await asyncio.to_thread(build_mood_cover_png, mood_key, is_dark=True)
+        elif folder_id in FEATURING_COVER_FOLDERS:
+            payload, dark_payload = await self._render_featuring_covers(playlist, tracks)
+        else:
+            payload = await self._render_track_cover(playlist, tracks)
+        digest = sha256(payload)
+        if dark_payload is not None:
+            digest.update(sha256(dark_payload).digest())
+        prefix = THEMED_COVER_PREFIX if dark_payload is not None else ""
+        stem = prefix + digest.hexdigest()
+        filename = f"{stem}.png"
+        covers = {filename: payload}
+        if dark_payload is not None:
+            covers[f"{stem}-dark.png"] = dark_payload
+
+        def write_cover() -> None:
+            directory = self._cover_directory()
+            directory.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=directory) as temporary:
+                for name, data in covers.items():
+                    image_path = directory / name
+                    if not image_path.exists():
+                        temporary_path = Path(temporary) / name
+                        temporary_path.write_bytes(data)
+                        temporary_path.replace(image_path)
+
+        try:
+            await asyncio.to_thread(write_cover)
+        except OSError as err:
+            raise ResourceTemporarilyUnavailable("The playlist cover could not be stored") from err
+        playlist.metadata.images = UniqueList(
+            [
+                MediaItemImage(type=ImageType.THUMB, path=name, provider=self.instance_id)
+                for name in covers
+            ]
+        )
+
+    async def _render_track_cover(self, playlist: Playlist, tracks: list[Track]) -> bytes:
+        """Render the playlist name above available track artwork."""
         images: list[bytes] = []
         seen_sources: set[tuple[str, str]] = set()
         for track in tracks:
@@ -542,48 +642,83 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             if len(seen_sources) >= 8:
                 break
             seen_sources.add((image.provider, image.path))
-            try:
-                data = await get_image_thumb(
-                    self.mass, image.path, 600, image.provider, image_format="PNG"
-                )
-            except (OSError, ClientError, MediaNotFoundError, ProviderUnavailableError) as err:
-                self.logger.debug(
-                    "Last.fm cover source unavailable error_type=%s", type(err).__name__
-                )
-                continue
+            data = await self._read_cover_image(image)
             if data and data not in images:
                 images.append(data)
             if len(images) == 4:
                 break
-        right_title = playlist.name
-        if folder_id in {"user_artist_playlists_monthly", "global_artist_radio_playlists"}:
-            right_title = right_title.removeprefix("Featuring ")
-        elif folder_id == "global_mood_playlists" and (
-            category := category_for_key(playlist.item_id.removeprefix("global_mood_playlist_"))
-        ):
-            right_title = category.name
-        payload = await asyncio.to_thread(
-            build_split_cover_png, PLAYLIST_COVER_LABELS[folder_id], images, right_title
-        )
-        filename = sha256(payload).hexdigest() + ".png"
+        return await asyncio.to_thread(build_split_cover_png, playlist.name, images, "")
 
-        def write_cover() -> None:
-            directory = self._cover_directory()
-            directory.mkdir(parents=True, exist_ok=True)
-            image_path = directory / filename
-            if not image_path.exists():
-                with TemporaryDirectory(dir=directory) as temporary:
-                    temporary_path = Path(temporary) / filename
-                    temporary_path.write_bytes(payload)
-                    temporary_path.replace(image_path)
-
+    async def _render_featuring_covers(
+        self, playlist: Playlist, tracks: list[Track]
+    ) -> tuple[bytes, bytes]:
+        """Use the seed's top genre and portraits of artists in the prepared tracks."""
+        seed = playlist.name.removeprefix("Featuring ")
+        seed_key = seed.casefold()
         try:
-            await asyncio.to_thread(write_cover)
-        except OSError as err:
-            raise ResourceTemporarilyUnavailable("The playlist cover could not be stored") from err
-        playlist.metadata.images = UniqueList(
-            [MediaItemImage(type=ImageType.THUMB, path=filename, provider=self.instance_id)]
+            tags = await self.api.get_items("artist.getTopTags", {"artist": seed}, limit=50)
+        except MediaNotFoundError:
+            tags = []
+        genre = next((match for tag in tags if (match := genre_for_tag(tag.name))), None)
+        title = genre.name if genre else seed
+        genre_tag = genre.tag if genre else ""
+        artists: dict[str, Artist | ItemMapping] = {}
+        for track in tracks:
+            for artist in track.artists:
+                key = artist.name.casefold()
+                if key == seed_key or len(artists.keys() - {seed_key}) < 2:
+                    artists.setdefault(key, artist)
+            if seed_key in artists and len(artists) == 3:
+                break
+        lead = artists.pop(seed_key, None)
+        supporting = iter(artists.values())
+        portraits = (
+            await self._read_portrait(lead),
+            await self._read_portrait(next(supporting, None)),
+            await self._read_portrait(next(supporting, None)),
         )
+        return (
+            await asyncio.to_thread(
+                build_multiple_circles_with_motifs_cover_png,
+                title,
+                portraits,
+                genre_tag=genre_tag,
+                motif_seed=seed_key,
+            ),
+            await asyncio.to_thread(
+                build_multiple_circles_with_motifs_cover_png,
+                title,
+                portraits,
+                genre_tag=genre_tag,
+                motif_seed=seed_key,
+                is_dark=True,
+            ),
+        )
+
+    async def _read_portrait(self, artist: Artist | ItemMapping | None) -> bytes | None:
+        """Resolve one known artist reference only when its thumbnail is missing."""
+        if artist is None:
+            return None
+        if isinstance(artist, Artist) and artist.image:
+            return await self._read_cover_image(artist.image)
+        try:
+            item = await self.mass.music.get_item_by_uri(artist.uri)
+        except (MediaNotFoundError, ProviderUnavailableError) as err:
+            self.logger.debug("Last.fm portrait unavailable error_type=%s", type(err).__name__)
+            return None
+        if isinstance(item, Artist) and item.image:
+            return await self._read_cover_image(item.image)
+        return None
+
+    async def _read_cover_image(self, image: MediaItemImage) -> bytes | None:
+        """Read an existing thumbnail, skipping expected artwork failures."""
+        try:
+            return await get_image_thumb(
+                self.mass, image.path, 600, image.provider, image_format="PNG"
+            )
+        except (OSError, ClientError, MediaNotFoundError, ProviderUnavailableError) as err:
+            self.logger.debug("Last.fm cover source unavailable error_type=%s", type(err).__name__)
+            return None
 
     async def _remove_obsolete_covers(self, retained_covers: set[str]) -> None:
         """Keep current and previous generation artwork without unbounded daily growth."""

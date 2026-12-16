@@ -13,6 +13,8 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Track, UniqueList
 
+from music_assistant.helpers.datetime import now
+
 from .api_client import LastFMItem
 from .catalog import (
     DECADES,
@@ -33,19 +35,25 @@ from .recommendations import (
 )
 
 if TYPE_CHECKING:
+    from datetime import date
+
     from .recommendations import LastFMDiscovery
 
+SEASONAL_PLAYLIST_FOLDER = "global_seasonal_playlists"
+SEASONAL_PLAYLIST_PREFIX = "global_seasonal_playlist_"
+SEASONAL_TAG_LIMIT = 6
 PLAYLIST_FAMILIES = {
     "global_genre_playlist_": "global_genre_playlists",
     "user_genre_playlist_": "user_genre_playlists_monthly",
     "global_mood_playlist_": "global_mood_playlists",
     "global_decade_playlist_": "global_decade_playlists",
+    SEASONAL_PLAYLIST_PREFIX: SEASONAL_PLAYLIST_FOLDER,
     "user_artist_playlist_": "user_artist_playlists_monthly",
     "global_artist_radio_playlist_": "global_artist_radio_playlists",
 }
 GENRE_ARTIST_LIMIT = 15
-PERSONAL_GENRE_PLAYLIST_LIMIT = 10
-EXPLORE_GENRE_LIMIT = 20
+PERSONAL_GENRE_PLAYLIST_LIMIT = 15
+EXPLORE_GENRE_LIMIT = 30
 TAGS_PER_ARTIST = 5
 PERSONAL_GENRE_ARTIST_TRACK_LIMIT = 10
 PERSONAL_ARTIST_PLAYLIST_LIMIT = 10
@@ -53,6 +61,24 @@ GLOBAL_ARTIST_RADIO_PLAYLIST_LIMIT = 15
 ALBUM_SEED_LIMIT = 10
 ALBUM_RANDOM_POOL_LIMIT = 10
 ARTIST_PLAYLIST_RANDOM_POOL_LIMIT = 25
+
+
+def seasonal_seed_tags(today: date) -> tuple[str, ...]:
+    """Use local calendar dates; short occasions take priority over the season."""
+    month_day = (today.month, today.day)
+    if month_day >= (12, 27) or month_day <= (1, 3):
+        return ("new year",)
+    if today.month == 12 or month_day <= (1, 6):
+        return ("weihnachten", "christmas")
+    if (10, 15) <= month_day <= (10, 31):
+        return ("halloween",)
+    if 3 <= today.month <= 5:
+        return ("spring",)
+    if 6 <= today.month <= 8:
+        return ("summer",)
+    if 9 <= today.month <= 11:
+        return ("autumn",)
+    return ("winter",)
 
 
 class LastFMCollections:
@@ -68,6 +94,7 @@ class LastFMCollections:
         self._explore_genres = genre_profile.explore_genres if genre_profile is not None else None
         self._favorite_track_keys: set[tuple[str, str]] | None = None
         self._genre_seeds: list[PersonalSeed] | None = None
+        self._seasonal_recipes: list[PlaylistSpec] | None = None
 
     async def get_folder_items(self, folder_id: str) -> UniqueList[Artist | Album | Track]:
         """Build an album or genre row; playlist descriptors use get_playlist_specs."""
@@ -201,6 +228,10 @@ class LastFMCollections:
                 PlaylistSpec(f"global_decade_playlist_{item.key}", item.name, tag=item.tag)
                 for item in DECADES
             ]
+        if folder_id == SEASONAL_PLAYLIST_FOLDER:
+            if self._seasonal_recipes is None:
+                self._seasonal_recipes = await self.get_seasonal_playlist_specs(now().date())
+            return self._seasonal_recipes
         if folder_id == "user_genre_playlists_monthly":
             categories = (await self.get_genre_profile()).genres
             return [
@@ -224,6 +255,34 @@ class LastFMCollections:
                 for artist in artists[:GLOBAL_ARTIST_RADIO_PLAYLIST_LIMIT]
             ]
         return []
+
+    async def get_seasonal_playlist_specs(self, today: date) -> list[PlaylistSpec]:
+        """Keep primary seeds first, followed by distinct related tags within their quotas."""
+        seeds = seasonal_seed_tags(today)
+        selected = dict.fromkeys(seeds)
+        quota = (SEASONAL_TAG_LIMIT - len(seeds)) // len(seeds)
+        for seed in seeds:
+            try:
+                similar = await self.provider.api.get_items(
+                    "tag.getSimilar", {"tag": seed}, limit=15
+                )
+            except MediaNotFoundError:
+                continue
+            previous_count = len(selected)
+            for candidate in similar:
+                tag = " ".join(candidate.name.casefold().split())
+                if tag:
+                    selected.setdefault(tag)
+                if len(selected) - previous_count == quota:
+                    break
+        return [
+            PlaylistSpec(
+                f"{SEASONAL_PLAYLIST_PREFIX}{sha256(tag.encode()).hexdigest()}",
+                tag.title(),
+                tag=tag,
+            )
+            for tag in selected
+        ]
 
     async def get_playlist_spec(self, item_id: str) -> PlaylistSpec:
         """Authorize dynamic personal identities against the current user's recipe list."""
