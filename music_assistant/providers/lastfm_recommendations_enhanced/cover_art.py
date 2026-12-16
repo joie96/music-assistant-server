@@ -4,18 +4,18 @@ from colorsys import hls_to_rgb, rgb_to_hls
 from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
-from math import cos, pi, sin
+from math import cos, isqrt, pi, sin
 from pathlib import Path
 from random import Random
-from re import findall
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 CANVAS_SIZE = 1200
 _MOTIF_GAP = 36
+_MIN_MOTIF_RADIUS = 54
 _TITLE_MOTIF_GAP = 80
 
-TOP_INSET_HEIGHT = 210
+TOP_INSET_HEIGHT = 240
 PLACEHOLDER_COLORS = ("#2C2C2C", "#1F1F1F", "#151515", "#080808")
 
 
@@ -53,14 +53,14 @@ def build_split_cover_png(text_left: str, cover_images: list[bytes], text_right:
         )
     points.append((0, 0))
     draw.polygon(points, fill="black")
-    left_font = _load_font(110)
+    left_font = _load_font(124)
     left_position = (70, 50)
     has_secondary = bool(text_right.strip())
     left_width = 520 if has_secondary else CANVAS_SIZE - 2 * left_position[0]
     left_label = fit_cover_text(text_left, left_font, left_width)
     draw.text(left_position, left_label, fill="white", font=left_font)
     if has_secondary:
-        right_font = _load_font(78)
+        right_font = _load_font(88)
         right_label = fit_cover_text(text_right, right_font, 480)
         left_bounds = _text_ink_bounds(left_label, left_font)
         right_bounds = _text_ink_bounds(right_label, right_font)
@@ -159,54 +159,60 @@ ARTIST_COVER_COLORS = (
 )
 
 
-def build_multiple_circles_with_motifs_cover_png(
+def build_three_circle_cover_png(
     title: str,
     portraits: tuple[bytes | None, bytes | None, bytes | None],
     *,
-    genre_tag: str = "",
-    motif_seed: str = "",
     is_dark: bool = False,
 ) -> bytes:
-    """Render a heading and genre motifs above three overlapping circular portraits."""
+    """Render a heading above three overlapping circular portraits."""
     background, foreground = _select_cover_colors(title, ARTIST_COVER_COLORS, is_dark)
     lead, left, right = portraits
     with Image.new("RGB", (CANVAS_SIZE, CANVAS_SIZE), background) as canvas, BytesIO() as buffer:
         draw = ImageDraw.Draw(canvas)
-        font = _load_font(170)
+        font_size = 144
+        font = _load_font(font_size)
         lines = _wrap_title_if_needed(title, font)
         widest = max(font.getlength(line) for line in lines)
         if widest > 1040:
-            font = _load_font(max(32, int(170 * 1040 / widest)))
+            font = _load_font(max(32, int(font_size * 1040 / widest)))
         title_color = _contrasting_title_color(background)
         title_bottom = 0
         for index, line in enumerate(lines):
-            position = (80, 75 + 175 * index)
+            position = (80, 75 + 158 * index)
             label = fit_cover_text(line, font, 1040)
             draw.text(position, label, font=font, fill=title_color, anchor="lt")
             title_bottom = max(
                 title_bottom, draw.textbbox(position, label, font=font, anchor="lt")[3]
             )
-        layout = Random(motif_seed)  # noqa: S311
-        motif_top = title_bottom + _TITLE_MOTIF_GAP
-        if len(lines) > 1:
-            motif_top = max(445, motif_top)
-        _draw_genre_motifs(draw, layout, genre_tag, motif_top, foreground)
-        side_diameter = 560
-        side_top = CANVAS_SIZE - side_diameter + 69
-        side_bleed = 54
-        _paste_ellipse(
-            canvas,
-            left,
-            (-side_bleed, side_top, side_diameter, side_diameter),
-            accent_color=foreground,
-        )
-        _paste_ellipse(
-            canvas,
-            right,
-            (CANVAS_SIZE + side_bleed - side_diameter, side_top, side_diameter, side_diameter),
-            accent_color=foreground,
-        )
-        _paste_bottom_circle(canvas, lead, accent_color=foreground)
+        border = 18
+        lead_diameter = 720 + 2 * border
+        side_diameter = 552
+        lead_center_y = (title_bottom + CANVAS_SIZE) // 2
+        side_offset_y = 0
+        side_center_y = lead_center_y + side_offset_y
+        lead_half_chord = isqrt((lead_diameter // 2) ** 2 - side_offset_y**2)
+        side_center_x = round((CANVAS_SIZE // 2 - lead_half_chord) / 2)
+        for portrait, center_x, center_y, diameter in (
+            (left, side_center_x, side_center_y, side_diameter),
+            (right, CANVAS_SIZE - side_center_x, side_center_y, side_diameter),
+            (lead, CANVAS_SIZE // 2, lead_center_y, lead_diameter),
+        ):
+            position_x = center_x - diameter // 2
+            position_y = center_y - diameter // 2
+            _paste_ellipse(
+                canvas,
+                None,
+                (position_x, position_y, diameter, diameter),
+                accent_color=background,
+            )
+            inner_diameter = diameter - 2 * border
+            _paste_ellipse(
+                canvas,
+                portrait,
+                (position_x + border, position_y + border, inner_diameter, inner_diameter),
+                accent_color=foreground,
+            )
         canvas.save(buffer, format="PNG", optimize=True)
         return buffer.getvalue()
 
@@ -267,7 +273,7 @@ def fit_cover_text(
     return label.rstrip() + "..."
 
 
-_BOTTOM_CIRCLE_DIAMETER = 720
+_BOTTOM_CIRCLE_DIAMETER = 780
 _BOTTOM_CIRCLE_LEFT = (CANVAS_SIZE - _BOTTOM_CIRCLE_DIAMETER) // 2
 _BOTTOM_CIRCLE_TOP = CANVAS_SIZE - _BOTTOM_CIRCLE_DIAMETER + 125
 
@@ -308,100 +314,20 @@ def _paste_ellipse(
                     canvas.paste(fitted, (left, top), mask)
 
 
-_GENRE_SYMBOLS = (
-    ("\uea0b", {"metal", "metalcore", "rock", "punk"}),
-    ("\uf16a", {"rap", "hiphop", "grime", "trap"}),
-    ("\uea62", {"jazz", "bebop", "swing"}),
-    ("\ue019", {"blues", "rockabilly"}),
-    ("\ue87e", {"rnb", "soul", "funk", "gospel"}),
-    ("\ue521", {"classical", "baroque", "orchestral", "piano"}),
-    ("\uf15c", {"ambient", "downtempo", "chillout"}),
-    ("\ue1b8", {"electronic", "electronica", "edm", "techno", "house", "synthpop"}),
-    ("\ue03e", {"pop", "dancepop", "kpop", "jpop"}),
-)
-
-
-_DEFAULT_GENRE_SYMBOLS = ("\ue405", "\U000fffd8")
-_DEFAULT_GENRE_TAGS = {
-    "reggae",
-    "dub",
-    "ska",
-    "dancehall",
-    "rocksteady",
-    "ragga",
-    "dubwise",
-    "folk",
-    "neofolk",
-    "folktronica",
-    "country",
-    "bluegrass",
-    "americana",
-    "dreampop",
-    "shoegaze",
-    "shoegazing",
-    "etherealwave",
-}
-
-
-def _genre_symbols(genre_tag: str) -> tuple[str, ...]:
-    words = set(findall(r"[^\W_]+", genre_tag.casefold().replace("r&b", "rnb")))
-    if {"hip", "hop"} <= words:
-        words.add("hiphop")
-    if {"dream", "pop"} <= words or not _DEFAULT_GENRE_TAGS.isdisjoint(words):
-        return _DEFAULT_GENRE_SYMBOLS
-    return next(
-        ((glyph,) for glyph, tags in _GENRE_SYMBOLS if not tags.isdisjoint(words)),
-        _DEFAULT_GENRE_SYMBOLS,
-    )
-
-
-def _draw_genre_motifs(
-    draw: ImageDraw.ImageDraw, layout: Random, genre_tag: str, top: int, color: str
-) -> None:
-    glyphs = _genre_symbols(genre_tag)
-    glyph = glyphs[int(layout.random() * len(glyphs))]
-    gap = _MOTIF_GAP
-    bottom = _BOTTOM_CIRCLE_TOP - gap
-    third = CANVAS_SIZE // 3
-    draw.fontmode = "1"
-    sizes = [layout.randint(58, 66), layout.randint(80, 88), layout.randint(102, 114)]
-    layout.shuffle(sizes)
-    zones = (
-        (80, third - gap // 2),
-        (third + gap // 2, 2 * third - gap // 2),
-        (2 * third + gap // 2, CANVAS_SIZE - 80),
-    )
-    for (left, right), requested_size in zip(zones, sizes, strict=True):
-        size = requested_size
-        font = _load_material_font(size)
-        ink_left, ink_top, ink_right, ink_bottom = draw.textbbox(
-            (0, 0), glyph, font=font, anchor="lt"
-        )
-        while ink_bottom - ink_top > bottom - top:
-            size -= 1
-            font = _load_material_font(size)
-            ink_left, ink_top, ink_right, ink_bottom = draw.textbbox(
-                (0, 0), glyph, font=font, anchor="lt"
-            )
-        horizontal_slack = right - left - (ink_right - ink_left)
-        vertical_slack = bottom - top - (ink_bottom - ink_top)
-        horizontal = left - ink_left + round(layout.random() * horizontal_slack)
-        vertical = top - ink_top + round(layout.random() * vertical_slack)
-        draw.text((horizontal, vertical), glyph, font=font, fill=color, anchor="lt")
-
-
 def _scattered_motif_layout(
     layout: Random, *, title_bottom: int, has_single_title_line: bool, has_portrait: bool
 ) -> list[tuple[tuple[int, int], int]]:
     gap = _MOTIF_GAP
-    radii = [layout.randint(108, 118), layout.randint(78, 96), layout.randint(54, 68)]
+    radii = [
+        layout.randint(108, 118),
+        layout.randint(78, 96),
+        layout.randint(_MIN_MOTIF_RADIUS, 68),
+    ]
     layout.shuffle(radii)
     side_right = _BOTTOM_CIRCLE_LEFT - gap
     motif_top = title_bottom + _TITLE_MOTIF_GAP
     side_top = motif_top if has_single_title_line else max(600, motif_top)
-    middle_top = (
-        motif_top if has_single_title_line else max(445 if has_portrait else 650, motif_top)
-    )
+    middle_top = motif_top if has_single_title_line or has_portrait else max(650, motif_top)
     middle_bottom = _BOTTOM_CIRCLE_TOP - gap if has_portrait else 1040
     zones = (
         (gap, side_top, side_right, CANVAS_SIZE - gap),
@@ -413,7 +339,7 @@ def _scattered_motif_layout(
     stroke_padding = 8
     for (left, top, right, bottom), requested_radius in zip(zones, radii, strict=True):
         radius_limit = (min(right - left, bottom - top) - 1) // 2 - stroke_padding
-        if radius_limit <= 0:
+        if radius_limit < _MIN_MOTIF_RADIUS:
             continue
         radius = min(requested_radius, radius_limit)
         extent = radius + stroke_padding
@@ -426,10 +352,9 @@ def _scattered_motif_layout(
 
 
 _SEASONAL_SYMBOLS = {
-    "new year": "\uea65",
-    "spring": "\ue545",
+    "new year": "\uf09a",
     "summer": "\ue81a",
-    "autumn": "\uefd8",
+    "autumn": "\uf15c",
     "halloween": "\uf31d",
 }
 
@@ -450,7 +375,7 @@ def _draw_seasonal_motif(
         draw.line([point(*position) for position in points], fill=color, width=max(2, radius // 9))
 
     match season_seed:
-        case "weihnachten" | "christmas":
+        case "weihnachten" | "christmas" | "spring":
             draw.polygon(
                 [
                     point(0, -1),

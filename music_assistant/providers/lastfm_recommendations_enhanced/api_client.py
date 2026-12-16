@@ -180,7 +180,12 @@ class LastFMAPIClient:
         return weight if isfinite(weight) and weight >= 0 else None
 
     async def _request(
-        self, method: str, parameters: dict[str, str | int], *, use_cache: bool = True
+        self,
+        method: str,
+        parameters: dict[str, str | int],
+        *,
+        use_cache: bool = True,
+        retry_non_object: bool = True,
     ) -> dict[str, Any]:
         """Fetch one response through the shared rate gate and bounded MA cache."""
         fingerprint = sha256(orjson.dumps([method, sorted(parameters.items())])).hexdigest()
@@ -237,6 +242,7 @@ class LastFMAPIClient:
             )
             raise ResourceTemporarilyUnavailable("Last.fm request failed") from None
         except ValueError:
+            self.logger.warning("Last.fm response rejected method=%s reason=invalid_json", method)
             raise InvalidDataError("Last.fm returned invalid JSON") from None
         finally:
             self.logger.log(
@@ -244,6 +250,16 @@ class LastFMAPIClient:
                 "Last.fm HTTP GET finished method=%s elapsed=%.3fs (includes throttle wait)",
                 method,
                 perf_counter() - started,
+            )
+
+        if retry_non_object and not isinstance(data, dict):
+            self.logger.warning(
+                "Last.fm returned a non-object response method=%s response_type=%s; retrying once",
+                method,
+                type(data).__name__,
+            )
+            return await self._request(
+                method, parameters, use_cache=use_cache, retry_non_object=False
             )
 
         validated_data = self._validate_response(data, method, retry_after)
@@ -266,8 +282,14 @@ class LastFMAPIClient:
     def _validate_response(self, data: Any, method: str, retry_after: int) -> dict[str, Any]:
         """Validate API envelopes and represent explicitly missing catalogue items as empty lists."""
         if not isinstance(data, dict):
-            self.logger.debug("Last.fm response rejected method=%s reason=invalid_response", method)
-            raise InvalidDataError("Last.fm returned an invalid response")
+            self.logger.warning(
+                "Last.fm response rejected method=%s reason=invalid_response response_type=%s",
+                method,
+                type(data).__name__,
+            )
+            raise InvalidDataError(
+                f"Last.fm returned an invalid response for {method} ({type(data).__name__})"
+            )
         if "error" in data:
             error_code = str(data["error"])
             safe_error_code = (
@@ -301,14 +323,24 @@ class LastFMAPIClient:
                     error_code,
                 )
                 raise ResourceTemporarilyUnavailable("Last.fm is temporarily unavailable")
+            self.logger.warning(
+                "Last.fm response rejected method=%s reason=api_error error_code=%s",
+                method,
+                safe_error_code,
+            )
             raise InvalidDataError(
                 f"Last.fm request failed for {method} (error code {safe_error_code})"
             )
         if not isinstance(data.get(ITEM_METHODS[method][0]), dict):
-            self.logger.debug("Last.fm response rejected method=%s reason=invalid_envelope", method)
+            self.logger.warning(
+                "Last.fm response rejected method=%s reason=invalid_envelope", method
+            )
             raise InvalidDataError("Last.fm returned an invalid response envelope")
         root, item_key, _ttl = ITEM_METHODS[method]
         if not isinstance(data[root].get(item_key, []), list | dict):
+            self.logger.warning(
+                "Last.fm response rejected method=%s reason=invalid_item_list", method
+            )
             raise InvalidDataError("Last.fm returned an invalid item list")
         return data
 

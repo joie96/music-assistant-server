@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from contextlib import contextmanager
 from copy import deepcopy
@@ -10,7 +11,6 @@ from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
-from secrets import token_hex
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -27,6 +27,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import (
     AuthenticationFailed,
+    InvalidDataError,
     MediaNotFoundError,
     MusicAssistantError,
     ProviderUnavailableError,
@@ -59,7 +60,6 @@ from music_assistant.providers.lastfm_recommendations_enhanced.catalog import (
     GENRE_FOLDER_FAMILIES,
     GenreProfile,
     PlaylistSpec,
-    genre_for_tag,
 )
 from music_assistant.providers.lastfm_recommendations_enhanced.collections import (
     PLAYLIST_FAMILIES,
@@ -75,8 +75,8 @@ from music_assistant.providers.lastfm_recommendations_enhanced.constants import 
 from music_assistant.providers.lastfm_recommendations_enhanced.cover_art import (
     build_circle_with_motifs_cover_png,
     build_mood_cover_png,
-    build_multiple_circles_with_motifs_cover_png,
     build_split_cover_png,
+    build_three_circle_cover_png,
 )
 from music_assistant.providers.lastfm_recommendations_enhanced.recommendations import (
     DISCOVERY_FOLDERS,
@@ -438,7 +438,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         return folder
 
     @with_request_priority(RequestPriority.LOW)
-    async def _refresh_recommendations(self) -> None:  # noqa: PLR0915
+    async def _refresh_recommendations(self) -> None:
         """Rebuild all folders and playlists using the selected MA user's listening data."""
         async with self._refresh_lock:
             if self._is_unloading:
@@ -460,43 +460,10 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
                     genre_profile = replace(
                         genre_profile, explore_genres=await collections.get_explore_genres()
                     )
-                    folders = await self._get_recommendation_folders(genre_profile=genre_profile)
-                    playlists: dict[str, tuple[Playlist, list[Track]]] = {}
-                    for folder in folders:
-                        with self._log_folder_build(folder, playlists):
-                            prepared_tracks: dict[str, list[Track]] = {}
-                            if folder.item_id == "user_genre_playlists_monthly":
-                                completed = await collections.get_personal_genre_playlists()
-                                folder.items = UniqueList(
-                                    self._playlist(recipe) for recipe, _tracks in completed
-                                )
-                                prepared_tracks = {
-                                    recipe.item_id: tracks for recipe, tracks in completed
-                                }
-                            else:
-                                folder.items = await self._build_recommendation_items(
-                                    folder.item_id,
-                                    genre_profile=genre_profile,
-                                    discovery=LastFMDiscovery(self, state=resolution_state),
-                                )
-                            for item in folder.items:
-                                if isinstance(item, Playlist) and item.item_id not in playlists:
-                                    tracks = (
-                                        prepared_tracks[item.item_id]
-                                        if item.item_id in prepared_tracks
-                                        else await LastFMCollections(
-                                            LastFMDiscovery(
-                                                self,
-                                                state=resolution_state,
-                                            ),
-                                            genre_profile=genre_profile,
-                                        ).get_playlist_tracks(item.item_id)
-                                    )
-                                    await self._set_playlist_cover(item, tracks, folder.item_id)
-                                    playlists[item.item_id] = (item, tracks)
-                    seasonal = await self._build_seasonal_folder(collections, playlists)
-                    if seasonal.items:
-                        folders.append(seasonal)
+                    candidates = await self._get_recommendation_folders(genre_profile=genre_profile)
+                    folders, playlists, failed_count = await self._prepare_refresh_folders(
+                        candidates, collections, genre_profile, resolution_state, user_id
+                    )
             except MusicAssistantError as err:
                 self.logger.warning(
                     "Last.fm recommendations refresh failed error_type=%s elapsed=%.3fs",
@@ -531,18 +498,113 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             self._recommendation_user_id = user_id
             self._recommendation_folders = folders
             self._resolved_virtual_playlists = playlists
-            self.logger.debug(
-                "Last.fm recommendations built folders=%d playlists=%d elapsed=%.3fs",
+            self.logger.log(
+                logging.WARNING if failed_count else logging.DEBUG,
+                "Last.fm recommendations published folders=%d playlists=%d "
+                "failed_folders=%d elapsed=%.3fs",
                 len(folders),
                 len(playlists),
+                failed_count,
                 perf_counter() - started,
             )
+
+    async def _prepare_refresh_folders(
+        self,
+        candidates: list[RecommendationFolder],
+        seasonal_collections: LastFMCollections,
+        genre_profile: GenreProfile,
+        resolution_state: ResolutionState,
+        user_id: str,
+    ) -> tuple[list[RecommendationFolder], dict[str, tuple[Playlist, list[Track]]], int]:
+        """Keep failed folder writes out of the generation and reuse only same-user results."""
+        previous = (
+            {folder.item_id: folder for folder in self._recommendation_folders}
+            if self._recommendation_user_id == user_id
+            else {}
+        )
+        folders: list[RecommendationFolder] = []
+        playlists: dict[str, tuple[Playlist, list[Track]]] = {}
+        failed_count = 0
+        discovery = LastFMDiscovery(self, state=resolution_state)
+        collections = LastFMCollections(discovery, genre_profile=genre_profile)
+        for candidate in [*candidates, None]:
+            folder_id = candidate.item_id if candidate is not None else SEASONAL_PLAYLIST_FOLDER
+            started = perf_counter()
+            staged: dict[str, tuple[Playlist, list[Track]]] = {}
+            try:
+                if candidate is None:
+                    folder = await self._build_seasonal_folder(seasonal_collections, staged)
+                    if not folder.items:
+                        continue
+                else:
+                    folder = candidate
+                    with self._log_folder_build(folder, playlists, staged):
+                        await self._prepare_folder_playlists(
+                            folder, collections, discovery, genre_profile, playlists, staged
+                        )
+            except MusicAssistantError as err:
+                can_continue = isinstance(err, InvalidDataError)
+                fallback = previous.get(folder_id) if can_continue else None
+                self.logger.warning(
+                    "Last.fm folder build failed folder=%s error_type=%s action=%s elapsed=%.3fs",
+                    folder_id,
+                    type(err).__name__,
+                    "retained_previous" if fallback else "omitted" if can_continue else "aborted",
+                    perf_counter() - started,
+                )
+                if not can_continue:
+                    raise
+                failed_count += 1
+                if fallback is not None:
+                    folders.append(fallback)
+                    for item in fallback.items:
+                        if isinstance(item, Playlist) and item.provider == self.instance_id:
+                            if entry := self._resolved_virtual_playlists.get(item.item_id):
+                                playlists[item.item_id] = entry
+                continue
+            folders.append(folder)
+            playlists.update(staged)
+        return folders, playlists, failed_count
+
+    async def _prepare_folder_playlists(
+        self,
+        folder: RecommendationFolder,
+        collections: LastFMCollections,
+        discovery: LastFMDiscovery,
+        genre_profile: GenreProfile,
+        playlists: dict[str, tuple[Playlist, list[Track]]],
+        staged: dict[str, tuple[Playlist, list[Track]]],
+    ) -> None:
+        """Resolve one folder and stage its virtual playlists for publication."""
+        prepared_tracks: dict[str, list[Track]] = {}
+        if folder.item_id == "user_genre_playlists_monthly":
+            completed = await collections.get_personal_genre_playlists()
+            folder.items = UniqueList(self._playlist(recipe) for recipe, _tracks in completed)
+            prepared_tracks = {recipe.item_id: tracks for recipe, tracks in completed}
+        else:
+            folder.items = await self._build_recommendation_items(
+                folder.item_id, genre_profile=genre_profile, discovery=discovery
+            )
+        for item in folder.items:
+            if (
+                isinstance(item, Playlist)
+                and item.item_id not in playlists
+                and item.item_id not in staged
+            ):
+                tracks = (
+                    prepared_tracks[item.item_id]
+                    if item.item_id in prepared_tracks
+                    else await collections.get_playlist_tracks(item.item_id)
+                )
+                await self._set_playlist_cover(item, tracks, folder.item_id)
+                staged[item.item_id] = (item, tracks)
 
     @contextmanager
     def _log_folder_build(
         self,
         folder: RecommendationFolder,
         playlists: dict[str, tuple[Playlist, list[Track]]],
+        staged: dict[str, tuple[Playlist, list[Track]]],
     ) -> Iterator[None]:
         """Log a folder's start and its summary only after successful preparation."""
         started = perf_counter()
@@ -555,7 +617,10 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             folder.item_id,
             len(folder.items),
             len(playlist_items),
-            sum(len(playlists[item.item_id][1]) for item in playlist_items),
+            sum(
+                len((staged if item.item_id in staged else playlists)[item.item_id][1])
+                for item in playlist_items
+            ),
             perf_counter() - started,
         )
 
@@ -653,16 +718,10 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
     async def _render_featuring_covers(
         self, playlist: Playlist, tracks: list[Track]
     ) -> tuple[bytes, bytes]:
-        """Use the seed's top genre and portraits of artists in the prepared tracks."""
+        """Use the seed artist's name and portraits from the prepared tracks."""
         seed = playlist.name.removeprefix("Featuring ")
         seed_key = seed.casefold()
-        try:
-            tags = await self.api.get_items("artist.getTopTags", {"artist": seed}, limit=50)
-        except MediaNotFoundError:
-            tags = []
-        genre = next((match for tag in tags if (match := genre_for_tag(tag.name))), None)
-        title = genre.name if genre else seed
-        genre_tag = genre.tag if genre else ""
+        title = f"Ft. {seed}"
         artists: dict[str, Artist | ItemMapping] = {}
         for track in tracks:
             for artist in track.artists:
@@ -678,23 +737,9 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             await self._read_portrait(next(supporting, None)),
             await self._read_portrait(next(supporting, None)),
         )
-        motif_seed = token_hex(8)
         return (
-            await asyncio.to_thread(
-                build_multiple_circles_with_motifs_cover_png,
-                title,
-                portraits,
-                genre_tag=genre_tag,
-                motif_seed=motif_seed,
-            ),
-            await asyncio.to_thread(
-                build_multiple_circles_with_motifs_cover_png,
-                title,
-                portraits,
-                genre_tag=genre_tag,
-                motif_seed=motif_seed,
-                is_dark=True,
-            ),
+            await asyncio.to_thread(build_three_circle_cover_png, title, portraits),
+            await asyncio.to_thread(build_three_circle_cover_png, title, portraits, is_dark=True),
         )
 
     async def _read_portrait(self, artist: Artist | ItemMapping | None) -> bytes | None:

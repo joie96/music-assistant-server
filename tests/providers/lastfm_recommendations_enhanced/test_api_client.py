@@ -407,6 +407,39 @@ async def test_global_tags_use_documented_envelope_and_shared_cache(
     session.get.assert_called_once()
 
 
+async def test_non_object_response_is_retried_and_only_valid_data_is_cached(
+    cached_client: tuple[LastFMAPIClient, MagicMock, Mock],
+) -> None:
+    """Recover from an invalid JSON shape without caching it as a valid empty result."""
+    client, session, cache = cached_client
+    response = session.get.return_value.__aenter__.return_value
+    valid_data = {"similarartists": {"artist": [{"name": "Similar Artist"}]}}
+    response.json.side_effect = [None, valid_data]
+
+    items = await client.get_items("artist.getSimilar", {"artist": "Seed Artist"})
+
+    assert [item.name for item in items] == ["Similar Artist"]
+    assert session.get.call_count == 2
+    assert session.get.call_args_list[0] == session.get.call_args_list[1]
+    cache.set.assert_awaited_once()
+    assert cache.set.call_args.args[1]["data"] == valid_data
+
+
+async def test_repeated_non_object_response_reports_method_without_caching(
+    cached_client: tuple[LastFMAPIClient, MagicMock, Mock],
+) -> None:
+    """Surface a persistent invalid response after at most one retry."""
+    client, session, cache = cached_client
+    response = session.get.return_value.__aenter__.return_value
+    response.json.side_effect = [None, []]
+
+    with pytest.raises(InvalidDataError, match=r"artist\.getSimilar \(list\)"):
+        await client.get_items("artist.getSimilar", {"artist": "Seed Artist"})
+
+    assert session.get.call_count == 2
+    cache.set.assert_not_awaited()
+
+
 async def test_cached_slot_collision_never_returns_other_query(
     cached_client: tuple[LastFMAPIClient, MagicMock, Mock],
 ) -> None:

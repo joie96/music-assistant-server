@@ -12,6 +12,7 @@ from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.enums import ImageType, MediaType, ProviderFeature, ProviderType
 from music_assistant_models.errors import (
     AuthenticationFailed,
+    InvalidDataError,
     MediaNotFoundError,
     ResourceTemporarilyUnavailable,
 )
@@ -848,7 +849,7 @@ async def test_playlist_cover_titles_and_cached_image_reads(
 @pytest.mark.parametrize(
     "folder_id", ["user_artist_playlists_monthly", "global_artist_radio_playlists"]
 )
-async def test_featuring_cover_uses_ranked_genre_and_artists_not_track_artwork(
+async def test_featuring_cover_uses_seed_title_and_artist_portraits(
     provider: LastFMRecommendationsEnhancedProvider, monkeypatch: pytest.MonkeyPatch, folder_id: str
 ) -> None:
     """Keep the lead first even when similar artists appear earlier in the tracks."""
@@ -858,9 +859,7 @@ async def test_featuring_cover_uses_ranked_genre_and_artists_not_track_artwork(
         name="Featuring Radiohead",
         provider_mappings=set(),
     )
-    provider.api = Mock(
-        get_items=AsyncMock(return_value=[LastFMItem("seen live"), LastFMItem("indie rock")])
-    )
+    provider.api = Mock(get_items=AsyncMock())
     tracks = []
     for name in ("Muse", "MUSE", "Blur", "Other", "Radiohead"):
         track = track_with_cover(name, "track.png")
@@ -877,13 +876,11 @@ async def test_featuring_cover_uses_ranked_genre_and_artists_not_track_artwork(
     fetch = AsyncMock(side_effect=[b"lead", b"support-one", b"support-two"])
     render = Mock(return_value=b"cover")
     monkeypatch.setattr(provider_module, "get_image_thumb", fetch)
-    monkeypatch.setattr(provider_module, "build_multiple_circles_with_motifs_cover_png", render)
+    monkeypatch.setattr(provider_module, "build_three_circle_cover_png", render)
 
     await provider._set_playlist_cover(playlist, tracks, folder_id)
 
-    provider.api.get_items.assert_awaited_once_with(
-        "artist.getTopTags", {"artist": "Radiohead"}, limit=50
-    )
+    provider.api.get_items.assert_not_awaited()
     provider.mass.music.get_item_by_uri.assert_awaited_once_with(tracks[2].artists[0].uri)
     assert [call.args[1] for call in fetch.await_args_list] == [
         "Radiohead.png",
@@ -891,11 +888,9 @@ async def test_featuring_cover_uses_ranked_genre_and_artists_not_track_artwork(
         "Blur.png",
     ]
     portraits = (b"lead", b"support-one", b"support-two")
-    motif_seed = render.call_args_list[0].kwargs["motif_seed"]
-    assert len(motif_seed) == 16
     assert render.call_args_list == [
-        call("Indie Rock", portraits, genre_tag="indie rock", motif_seed=motif_seed),
-        call("Indie Rock", portraits, genre_tag="indie rock", motif_seed=motif_seed, is_dark=True),
+        call("Ft. Radiohead", portraits),
+        call("Ft. Radiohead", portraits, is_dark=True),
     ]
     assert playlist.image is not None
     assert await provider.resolve_image(playlist.image.path) == b"cover"
@@ -1261,7 +1256,7 @@ async def test_refresh_builds_dynamic_genres_from_unmapped_streaming_artist(
     )
     assert (
         sum(call.args[0] == "artist.getTopTags" for call in provider.api.get_items.await_args_list)
-        == 2
+        == 1
     )
     tags = [genre_for_tag("Shoegaze"), genre_for_tag("Dream Pop")]
     for category in tags:
@@ -1282,6 +1277,73 @@ async def test_refresh_builds_dynamic_genres_from_unmapped_streaming_artist(
             await provider.get_playlist_tracks(playlist_id)
     provider.api.get_items.assert_not_awaited()
     provider.mass.statistics.get_top_items.assert_not_awaited()
+
+
+@pytest.mark.parametrize("same_user", [True, False])
+async def test_invalid_folder_preserves_other_folders_and_only_same_user_fallback(
+    provider: LastFMRecommendationsEnhancedProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    same_user: bool,
+) -> None:
+    """Publish completed folders and keep partially prepared playlists out of the result."""
+    provider.mass.webserver.auth.get_user = AsyncMock(
+        return_value=Mock(user_id="DEBUG", enabled=True)
+    )
+    provider._recommendation_user_id = "DEBUG" if same_user else "other-user"
+    bad_folder_id = "global_artist_radio_playlists"
+    previous_playlist, first, staged, broken, last = (
+        provider._playlist(PlaylistSpec(f"global_artist_radio_playlist_{name}", name))
+        for name in ("Previous", "First", "Staged", "Broken", "Last")
+    )
+    previous = RecommendationFolder(
+        item_id=bad_folder_id,
+        provider=provider.instance_id,
+        name="Previous",
+        items=UniqueList([previous_playlist]),
+    )
+    provider._recommendation_folders = [previous]
+    provider._resolved_virtual_playlists = {previous_playlist.item_id: (previous_playlist, [])}
+    folder_ids = ["global_genre_playlists", bad_folder_id, "global_mood_playlists"]
+    candidates = [
+        RecommendationFolder(item_id=folder_id, provider=provider.instance_id, name=folder_id)
+        for folder_id in folder_ids
+    ]
+    monkeypatch.setattr(
+        LastFMCollections, "get_genre_profile", AsyncMock(return_value=GENRE_PROFILE)
+    )
+    monkeypatch.setattr(LastFMCollections, "get_explore_genres", AsyncMock(return_value=()))
+    monkeypatch.setattr(
+        LastFMCollections, "get_seasonal_playlist_specs", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(provider, "_get_recommendation_folders", AsyncMock(return_value=candidates))
+    monkeypatch.setattr(
+        provider,
+        "_build_recommendation_items",
+        AsyncMock(
+            side_effect=[UniqueList([first]), UniqueList([staged, broken]), UniqueList([last])]
+        ),
+    )
+    monkeypatch.setattr(
+        LastFMCollections,
+        "get_playlist_tracks",
+        AsyncMock(side_effect=[[], [], InvalidDataError("private payload"), []]),
+    )
+    monkeypatch.setattr(provider, "_set_playlist_cover", AsyncMock())
+    monkeypatch.setattr(provider, "_remove_obsolete_covers", AsyncMock())
+
+    await provider._refresh_recommendations()
+
+    expected_folders = [candidates[0], previous, candidates[2]] if same_user else candidates[::2]
+    expected_playlists = {first.item_id, last.item_id}
+    if same_user:
+        expected_playlists.add(previous_playlist.item_id)
+    assert provider._recommendation_folders == expected_folders
+    assert set(provider._resolved_virtual_playlists) == expected_playlists
+    assert f"folder={bad_folder_id} error_type=InvalidDataError" in caplog.text
+    assert f"action={'retained_previous' if same_user else 'omitted'}" in caplog.text
+    assert "failed_folders=1" in caplog.text
+    assert "private payload" not in caplog.text
 
 
 async def test_failed_global_tag_refresh_preserves_previous_generation(

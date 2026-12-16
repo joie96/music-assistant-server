@@ -57,20 +57,14 @@ Additional languages use the same nested JSON structure in
 The local files are not included in the central English translation catalog.
 Mood mixes use server-rendered, text-free pictograms with a distinct color pair
 for each mood. Their covers are independent of the UI language and track artwork.
-The bundled font is a 23-glyph subset of [Google Material Symbols Outlined](https://github.com/google/material-design-icons)
+The bundled font is a 14-glyph subset of [Google Material Symbols Outlined](https://github.com/google/material-design-icons)
 (Copyright 2026 Google LLC, Apache License 2.0), extracted with fontTools from
 `material_symbols_icons` 4.2960.0. The contours and variation data are unchanged.
 The renderer uses the former Mashin settings: `FILL=1`, `wght=400`, `opsz=48`,
 and `GRAD=0`. The Apache 2.0 license is included in the repository's `LICENSE`.
-Featuring mixes use the lead artist's highest-ranked Last.fm genre tag as the
-cover heading, or the artist's name if no genre is available. A circular lead
-portrait rises slightly above two smaller circular portraits of other artists
-in the mix. All three are cropped at the bottom edge.
-Three Material Symbols of different sizes sit between the heading and portraits.
-Genre families use Bolt (metal and rock), Mode Heat (hip-hop and rap), Nightlife
-(jazz), Album (blues), Favorite (R&B, soul and funk), Piano (classical), Cloud
-(ambient), Graphic EQ (electronic), or Radio (pop). Reggae, folk, dream pop,
-related genres, and unknown tags use a seeded choice of Music Note or Music Note 2.
+Featuring mixes use `Ft. <lead artist>` as the cover heading. The lead portrait
+rises above two smaller circular portraits of other artists in the mix, with no
+motifs. Background-colored borders separate the overlapping portraits.
 Missing portraits keep their slots rather than showing track or album artwork.
 Mood, seasonal, featuring, and artist radio covers publish two thumbnails.
 The first is the light/default cover (`theme-v1-<hash>.png`); the matching
@@ -79,10 +73,10 @@ Mashin selects the thumbnail for its active theme through the standard image
 proxy. Other clients can continue using the first thumbnail. Both files are
 generated on recommendation refresh and retained together.
 Seasonal tag mixes scatter motifs of different sizes around a round artist
-portrait cropped by the lower edge when artwork is available. Christmas uses
-stars and winter uses snowflakes. The other seasons use Material Symbols:
-Celebration for New Year, Local Florist for spring, Sunny for summer, Air for
-autumn, and Star Shine for Halloween.
+portrait cropped by the lower edge when artwork is available. Christmas and
+spring use custom sparkles, and winter uses snowflakes. The other seasons use
+Material Symbols: Star for New Year, Sunny for summer, Cloud for autumn, and
+Star Shine for Halloween.
 
 ## Folders and Selection Logic
 
