@@ -189,7 +189,7 @@ async def test_seasonal_folder_replaces_empty_subtags_with_generated_mixes(
     has_main: bool,
     has_providers: bool,
 ) -> None:
-    """Shuffle only subtags and stage playable mixes with their own covers."""
+    """Shuffle subtags and source hits, skipping short sources before staging mixes."""
     recipes = [PlaylistSpec("mix-0", "Weihnachten", tag="weihnachten")] + [
         PlaylistSpec(f"mix-{rank}", f"Tag {rank}", tag=f"tag {rank}") for rank in range(1, 15)
     ]
@@ -224,10 +224,10 @@ async def test_seasonal_folder_replaces_empty_subtags_with_generated_mixes(
     search = AsyncMock(
         side_effect=[
             SearchResults(),
-            SearchResults(playlists=UniqueList([native[0]])),
+            SearchResults(playlists=UniqueList([native[-1], native[1], native[0]])),
             *(
-                SearchResults(playlists=UniqueList([native[0], native[rank], native[-1]]))
-                for rank in range(1, 13)
+                SearchResults(playlists=UniqueList([native[0], native[-1], native[rank]]))
+                for rank in range(2, 13)
             ),
         ]
     )
@@ -250,13 +250,13 @@ async def test_seasonal_folder_replaces_empty_subtags_with_generated_mixes(
     collections.get_playlist_tracks.assert_awaited_once_with("mix-0")
     subtag_count = 12 - int(has_main) if has_providers else 0
     expected_ids = (["mix-0"] if has_main else []) + [
-        f"mix-{rank}" for rank in range(12, 12 - subtag_count, -1)
+        f"mix-{rank}" for rank in range(13, 13 - subtag_count, -1)
     ]
     assert list(snapshot) == expected_ids
     assert folder.items == [playlist for playlist, _tracks in snapshot.values()]
     assert all(playlist.provider == provider.instance_id for playlist in folder.items)
     expected_tags = (
-        [f"tag {rank}" for rank in range(14, 12 - subtag_count, -1)] if has_providers else []
+        [f"tag {rank}" for rank in range(14, 13 - subtag_count, -1)] if has_providers else []
     )
     assert [entry.args[0] for entry in search.await_args_list] == expected_tags
     assert [entry.args[0] for entry in source_tracks.await_args_list] == (

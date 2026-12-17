@@ -463,11 +463,13 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
     async def _get_seasonal_source_tracks(
         self, tag: str, providers: list[str], seen_sources: set[tuple[str, str]]
     ) -> list[Track]:
-        """Use all playable tracks from the first source that meets the minimum length."""
+        """Use all playable tracks from a qualifying source among the top search hits."""
         results = await self.mass.music.search(
             tag, media_types=[MediaType.PLAYLIST], limit=SEASONAL_SOURCE_LIMIT, providers=providers
         )
-        for source in results.playlists[:SEASONAL_SOURCE_LIMIT]:
+        candidates = results.playlists[:SEASONAL_SOURCE_LIMIT]
+        shuffle(candidates)
+        for source in candidates:
             key = (source.provider, source.item_id)
             if not source.available or key in seen_sources:
                 continue

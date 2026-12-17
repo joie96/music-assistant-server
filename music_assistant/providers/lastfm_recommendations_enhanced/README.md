@@ -201,9 +201,10 @@ for the occasion. The base season has two reserved slots, one for its main tag
 and one for a playable subtag. Outside those dates, the base season can fill
 all 12 slots. Only each theme's main tag uses Last.fm `tag.getTopTracks` and
 resolves tracks through MA. Curated subtags are shuffled and searched as provider
-playlists. A source qualifies with at least 25 playable
-tracks; the generated mix keeps all playable tracks in source order without a
-50-track cap. Short or unavailable sources are skipped. Each theme fills its
+playlists. For each subtag, the top three hits are tried in random order until
+one has at least 25 playable tracks. If none qualifies, the next subtag is tried.
+The generated mix keeps all playable tracks in source order without a
+50-track cap. Each theme fills its
 quota or stops when it runs out of matches. Mixes use title-cased tag names and
 seasonal artwork; the source playlists themselves are not shown.
 Their covers cycle through 20 contrasting color pairs in folder order, using
