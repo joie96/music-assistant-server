@@ -192,21 +192,22 @@ excluded matches are skipped in favor of the next candidate. Resolution stops at
 the result limit or when the pool runs out, not after a fixed number of misses.
 Rate limits and temporary source errors are handled separately from ordinary misses.
 
-**Seasonal playlists (`global_seasonal_playlists`):** Up to 12 playlists, with
-curated tag mixes of up to 50 playable tracks each shown before native provider
-playlists. The server's local date selects the theme at refresh time. New Year
-(December 27 to January 3) takes precedence over Christmas (December 1 to
-January 6); Halloween (October 15 to 31) takes precedence over autumn. Otherwise
-the themes are spring (March to May), summer (June to August), autumn (September
-to November), and winter (January to February). Each theme has a fixed tag list
-and each mix uses `tag.getTopTracks` to resolve tracks through MA. One bounded
-playlist search per tag supplies native playlists. Results are taken in turns
-from each tag's ranked list, skipping unavailable or duplicate hits, until the
-folder reaches 12 items or runs out of matches. Generated mixes use title-cased
-tag names and seasonal artwork.
+**Seasonal playlists (`global_seasonal_playlists`):** Up to 12 generated playlists.
+The server's local date selects the base season at refresh time: spring (March
+to May), summer (June to August), autumn (September to November), or winter
+(December to February). During Halloween (October 15 to 31), Christmas
+(December 1 to 26), or New Year (December 27 to January 3), up to 10 mixes are
+for the occasion. The base season has two reserved slots, one for its main tag
+and one for a playable subtag. Outside those dates, the base season can fill
+all 12 slots. Only each theme's main tag uses Last.fm `tag.getTopTracks` and
+resolves tracks through MA. Curated subtags are shuffled and searched as provider
+playlists. A source qualifies with at least 25 playable
+tracks; the generated mix keeps all playable tracks in source order without a
+50-track cap. Short or unavailable sources are skipped. Each theme fills its
+quota or stops when it runs out of matches. Mixes use title-cased tag names and
+seasonal artwork; the source playlists themselves are not shown.
 Their covers cycle through 20 contrasting color pairs in folder order, using
-every pair once before repeating any. Native playlists keep their source identity
-and artwork.
+every pair once before repeating any.
 
 | Folder ID | Title | Contents | Selection logic |
 | --- | --- | --- | --- |

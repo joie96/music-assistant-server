@@ -76,25 +76,34 @@ async def test_personal_artist_playlist_recipes_use_eighteen_ma_seeds(
 
 
 @pytest.mark.parametrize(
-    ("today", "main_tag", "german_tag", "season_year"),
+    ("today", "main_tag", "german_tag", "season_year", "secondary"),
     [
-        (date(2026, 12, 26), "christmas", "deutsche weihnachts hits", 2026),
-        (date(2026, 12, 27), "new year", "deutsche silvester hits", 2026),
-        (date(2027, 1, 3), "new year", "deutsche silvester hits", 2026),
-        (date(2027, 1, 4), "christmas", "deutsche weihnachts hits", 2026),
-        (date(2027, 1, 7), "winter", "deutscher wintermix", 2027),
-        (date(2026, 3, 1), "spring", "deutscher fr\u00fchlingsmix", 2026),
-        (date(2027, 6, 1), "summer", "deutsche sommer hits", 2027),
-        (date(2027, 10, 14), "autumn", "deutscher herbstmix", 2027),
-        (date(2027, 10, 15), "halloween", "deutsche halloween hits", 2027),
+        (date(2026, 11, 30), "autumn", "deutscher herbstmix", 2026, None),
+        (date(2026, 12, 1), "christmas", "deutsche weihnachts hits", 2026, "winter"),
+        (date(2026, 12, 26), "christmas", "deutsche weihnachts hits", 2026, "winter"),
+        (date(2026, 12, 27), "new year", "deutsche silvester hits", 2026, "winter"),
+        (date(2027, 1, 3), "new year", "deutsche silvester hits", 2026, "winter"),
+        (date(2027, 1, 4), "winter", "deutscher wintermix", 2027, None),
+        (date(2026, 3, 1), "spring", "deutscher fr\u00fchlingsmix", 2026, None),
+        (date(2027, 6, 1), "summer", "deutsche sommer hits", 2027, None),
+        (date(2027, 10, 14), "autumn", "deutscher herbstmix", 2027, None),
+        (date(2027, 10, 15), "halloween", "deutsche halloween hits", 2027, "autumn"),
+        (date(2027, 10, 31), "halloween", "deutsche halloween hits", 2027, "autumn"),
+        (date(2027, 11, 1), "autumn", "deutscher herbstmix", 2027, None),
     ],
 )
 def test_seasonal_recipes_use_curated_tags_without_api_calls(
-    collections: LastFMCollections, today: date, main_tag: str, german_tag: str, season_year: int
+    collections: LastFMCollections,
+    today: date,
+    main_tag: str,
+    german_tag: str,
+    season_year: int,
+    secondary: str | None,
 ) -> None:
     """Prefer calendar events and include both German and year-specific searches."""
-    recipes = collections.get_seasonal_playlist_specs(today)
+    recipes, *additional = collections.get_seasonal_playlist_groups(today)
     assert recipes[0].tag == main_tag
+    assert [group[0].tag for group in additional] == ([secondary] if secondary else [])
     assert len(recipes) >= 12
     subtags = {recipe.tag for recipe in recipes[1:]}
     assert german_tag in subtags

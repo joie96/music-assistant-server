@@ -83,7 +83,6 @@ from music_assistant.providers.lastfm_recommendations_enhanced.cover_art import 
 from music_assistant.providers.lastfm_recommendations_enhanced.recommendations import (
     DISCOVERY_FOLDERS,
     RESOLUTION_RETRY_DELAY,
-    RESULT_LIMIT,
     LastFMDiscovery,
     ResolutionState,
 )
@@ -110,6 +109,8 @@ TOP_ITEMS_FOLDERS: tuple[tuple[str, MediaType, str], ...] = (
 )
 TOP_ITEMS_LIMIT = 50
 SEASONAL_SOURCE_LIMIT = 3
+SEASONAL_SOURCE_MIN_TRACKS = 25
+SEASONAL_SECONDARY_LIMIT = 2
 FEATURING_COVER_FOLDERS = {"user_artist_playlists_monthly", "global_artist_radio_playlists"}
 THEMED_COVER_PREFIX = "theme-v1-"
 
@@ -407,7 +408,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         collections: LastFMCollections,
         playlists: dict[str, tuple[Playlist, list[Track]]],
     ) -> RecommendationFolder:
-        """Build a Last.fm main mix followed by playable mixes from shuffled subtags."""
+        """Build each active season's main mix and shuffled subtags within its quota."""
         texts = await self._get_media_texts("recommendations")
         text = texts[SEASONAL_PLAYLIST_FOLDER]
         folder = RecommendationFolder(
@@ -416,46 +417,53 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             name=text["name"],
             subtitle=text["subtitle"],
         )
-        recipes = await collections.get_playlist_specs(SEASONAL_PLAYLIST_FOLDER)
-        if not recipes:
-            return folder
-        main, *subtags = recipes
-        season_seed = main.tag or ""
-        shuffle(subtags)
+        groups = collections.get_seasonal_playlist_groups()
         providers = self.mass.music.get_unique_providers()
         seen_sources: set[tuple[str, str]] = set()
-        for recipe in [main, *subtags]:
-            if len(folder.items) >= SEASONAL_PLAYLIST_LIMIT:
-                break
-            try:
-                if recipe is main:
-                    tracks = await collections.get_playlist_tracks(recipe.item_id)
-                elif providers and recipe.tag:
-                    tracks = await self._get_seasonal_source_tracks(
-                        recipe.tag, providers, seen_sources
-                    )
-                else:
+        for index, (main, *subtags) in enumerate(groups):
+            is_secondary = index > 0
+            remaining = SEASONAL_PLAYLIST_LIMIT
+            if len(groups) > 1:
+                remaining = (
+                    SEASONAL_SECONDARY_LIMIT
+                    if is_secondary
+                    else SEASONAL_PLAYLIST_LIMIT - SEASONAL_SECONDARY_LIMIT
+                )
+            shuffle(subtags)
+            for recipe in (main, *subtags):
+                if remaining == 0:
                     break
-            except MediaNotFoundError:
-                continue
-            if not tracks:
-                continue
-            playlist = self._playlist(recipe)
-            await self._set_playlist_cover(
-                playlist,
-                tracks,
-                SEASONAL_PLAYLIST_FOLDER,
-                season_seed=season_seed,
-                color_index=len(folder.items),
-            )
-            playlists[recipe.item_id] = (playlist, tracks)
-            folder.items.append(playlist)
+                try:
+                    if recipe is main:
+                        tracks = await collections.get_playlist_tracks(recipe.item_id)
+                    elif providers and recipe.tag:
+                        tracks = await self._get_seasonal_source_tracks(
+                            recipe.tag, providers, seen_sources
+                        )
+                    else:
+                        break
+                except MediaNotFoundError:
+                    tracks = []
+                if tracks or (is_secondary and recipe is main):
+                    remaining -= 1
+                if not tracks:
+                    continue
+                playlist = self._playlist(recipe)
+                await self._set_playlist_cover(
+                    playlist,
+                    tracks,
+                    SEASONAL_PLAYLIST_FOLDER,
+                    season_seed=main.tag or "",
+                    color_index=len(folder.items),
+                )
+                playlists[recipe.item_id] = (playlist, tracks)
+                folder.items.append(playlist)
         return folder
 
     async def _get_seasonal_source_tracks(
         self, tag: str, providers: list[str], seen_sources: set[tuple[str, str]]
     ) -> list[Track]:
-        """Use the first distinct provider playlist with playable tracks for the subtag."""
+        """Use all playable tracks from the first source that meets the minimum length."""
         results = await self.mass.music.search(
             tag, media_types=[MediaType.PLAYLIST], limit=SEASONAL_SOURCE_LIMIT, providers=providers
         )
@@ -466,16 +474,15 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             seen_sources.add(key)
             try:
                 items = await self.mass.music.playlists.tracks(
-                    source.item_id, source.provider, limit=RESULT_LIMIT
+                    source.item_id, source.provider, limit=0
                 )
             except MediaNotFoundError:
                 continue
-            tracks: list[Track] = []
-            for track in UniqueList(items):
-                if isinstance(track, Track) and track.available:
-                    tracks.append(replace(track, position=len(tracks) + 1))
-            if tracks:
-                return tracks
+            tracks = [track for track in items if isinstance(track, Track) and track.available]
+            if len(tracks) >= SEASONAL_SOURCE_MIN_TRACKS:
+                return [
+                    replace(track, position=position) for position, track in enumerate(tracks, 1)
+                ]
         return []
 
     @with_request_priority(RequestPriority.LOW)

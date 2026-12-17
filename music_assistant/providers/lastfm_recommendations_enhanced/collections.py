@@ -63,8 +63,8 @@ ALBUM_RANDOM_POOL_LIMIT = 10
 ARTIST_PLAYLIST_RANDOM_POOL_LIMIT = 25
 
 
-def seasonal_tags(today: date) -> tuple[str, ...]:
-    """Return the Last.fm main tag followed by curated provider playlist searches."""
+def _occasion_tags(today: date) -> tuple[str, ...]:
+    """Return the active occasion's main tag and curated provider searches, if any."""
     month_day = (today.month, today.day)
     if month_day >= (12, 27) or month_day <= (1, 3):
         outgoing_year = today.year - (today.month == 1)
@@ -87,11 +87,10 @@ def seasonal_tags(today: date) -> tuple[str, ...]:
             "latin dance party",
             "new year chillout",
         )
-    if today.month == 12 or month_day <= (1, 6):
-        christmas_year = today.year - (today.month == 1)
+    if (12, 1) <= month_day <= (12, 26):
         return (
             "christmas",
-            f"christmas hits {christmas_year}",
+            f"christmas hits {today.year}",
             "christmas classics",
             "christmas carols",
             "instrumental christmas",
@@ -128,6 +127,11 @@ def seasonal_tags(today: date) -> tuple[str, ...]:
             "spooky surf rock",
             "halloween oldies",
         )
+    return ()
+
+
+def _base_season_tags(today: date) -> tuple[str, ...]:
+    """Return the regular season's main tag and curated provider searches."""
     if 3 <= today.month <= 5:
         return (
             "spring",
@@ -222,7 +226,7 @@ class LastFMCollections:
         self._explore_genres = genre_profile.explore_genres if genre_profile is not None else None
         self._favorite_track_keys: set[tuple[str, str]] | None = None
         self._genre_seeds: list[PersonalSeed] | None = None
-        self._seasonal_recipes: list[PlaylistSpec] | None = None
+        self._seasonal_groups: list[list[PlaylistSpec]] | None = None
 
     async def get_folder_items(self, folder_id: str) -> UniqueList[Artist | Album | Track]:
         """Build an album or genre row; playlist descriptors use get_playlist_specs."""
@@ -357,9 +361,7 @@ class LastFMCollections:
                 for item in DECADES
             ]
         if folder_id == SEASONAL_PLAYLIST_FOLDER:
-            if self._seasonal_recipes is None:
-                self._seasonal_recipes = self.get_seasonal_playlist_specs(now().date())
-            return self._seasonal_recipes
+            return [recipe for group in self.get_seasonal_playlist_groups() for recipe in group]
         if folder_id == "user_genre_playlists_monthly":
             categories = (await self.get_genre_profile()).genres
             return [
@@ -384,15 +386,23 @@ class LastFMCollections:
             ]
         return []
 
-    def get_seasonal_playlist_specs(self, today: date) -> list[PlaylistSpec]:
-        """Return the active season's curated mixes in display order."""
+    def get_seasonal_playlist_groups(self, today: date | None = None) -> list[list[PlaylistSpec]]:
+        """Keep the active occasion and base season separate, with each main tag first."""
+        if today is None:
+            if self._seasonal_groups is None:
+                self._seasonal_groups = self.get_seasonal_playlist_groups(now().date())
+            return self._seasonal_groups
         return [
-            PlaylistSpec(
-                f"{SEASONAL_PLAYLIST_PREFIX}{sha256(tag.encode()).hexdigest()}",
-                tag.title(),
-                tag=tag,
-            )
-            for tag in seasonal_tags(today)
+            [
+                PlaylistSpec(
+                    f"{SEASONAL_PLAYLIST_PREFIX}{sha256(tag.encode()).hexdigest()}",
+                    tag.title(),
+                    tag=tag,
+                )
+                for tag in tags
+            ]
+            for tags in (_occasion_tags(today), _base_season_tags(today))
+            if tags
         ]
 
     async def get_playlist_spec(self, item_id: str) -> PlaylistSpec:
