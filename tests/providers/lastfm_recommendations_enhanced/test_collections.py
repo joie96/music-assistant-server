@@ -76,35 +76,31 @@ async def test_personal_artist_playlist_recipes_use_eighteen_ma_seeds(
 
 
 @pytest.mark.parametrize(
-    ("today", "tags"),
+    ("today", "main_tag", "german_tag", "season_year"),
     [
-        (date(2027, 1, 3), ["new year", "new years eve", "eurodance"]),
-        (
-            date(2027, 1, 4),
-            [
-                "weihnachten",
-                "christmas",
-                "christmas carols",
-                "instrumental christmas",
-                "christmas jazz",
-                "christmas soul",
-            ],
-        ),
-        (date(2027, 1, 7), ["winter", "winter ambient", "winter music"]),
-        (date(2027, 3, 1), ["spring", "springtime", "sunshine pop"]),
-        (date(2027, 6, 1), ["summer", "surf rock", "tropical house"]),
-        (date(2027, 10, 14), ["autumn", "autumnal", "rainy day"]),
-        (date(2027, 10, 15), ["halloween", "horror soundtrack", "halloween party", "horror punk"]),
+        (date(2026, 12, 26), "christmas", "deutsche weihnachts hits", 2026),
+        (date(2026, 12, 27), "new year", "deutsche silvester hits", 2026),
+        (date(2027, 1, 3), "new year", "deutsche silvester hits", 2026),
+        (date(2027, 1, 4), "christmas", "deutsche weihnachts hits", 2026),
+        (date(2027, 1, 7), "winter", "deutscher wintermix", 2027),
+        (date(2026, 3, 1), "spring", "deutscher fr\u00fchlingsmix", 2026),
+        (date(2027, 6, 1), "summer", "deutsche sommer hits", 2027),
+        (date(2027, 10, 14), "autumn", "deutscher herbstmix", 2027),
+        (date(2027, 10, 15), "halloween", "deutsche halloween hits", 2027),
     ],
 )
 def test_seasonal_recipes_use_curated_tags_without_api_calls(
-    collections: LastFMCollections, today: date, tags: list[str]
+    collections: LastFMCollections, today: date, main_tag: str, german_tag: str, season_year: int
 ) -> None:
-    """Prefer calendar events over the season and preserve the curated order."""
+    """Prefer calendar events and include both German and year-specific searches."""
     recipes = collections.get_seasonal_playlist_specs(today)
-    assert [recipe.tag for recipe in recipes] == tags
-    assert [recipe.name for recipe in recipes] == [tag.title() for tag in tags]
-    assert len({recipe.item_id for recipe in recipes}) == len(tags)
+    assert recipes[0].tag == main_tag
+    assert len(recipes) >= 12
+    subtags = {recipe.tag for recipe in recipes[1:]}
+    assert german_tag in subtags
+    assert f"{main_tag} hits {season_year}" in subtags
+    assert all(recipe.tag and recipe.name == recipe.tag.title() for recipe in recipes)
+    assert len({recipe.item_id for recipe in recipes}) == len(recipes)
     collections.provider.api.get_items.assert_not_called()
 
 

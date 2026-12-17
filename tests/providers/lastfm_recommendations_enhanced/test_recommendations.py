@@ -180,21 +180,17 @@ async def test_folder_listing_is_lightweight_and_translatable(
 
 
 @pytest.mark.parametrize(
-    ("tag_count", "mix_count", "hit_count", "has_providers"),
-    [(6, 6, 12, True), (3, 3, 12, True), (3, 2, 12, True), (3, 2, 4, True), (3, 3, 0, False)],
+    ("has_main", "has_providers"), [(True, True), (False, True), (True, False)]
 )
-async def test_seasonal_folder_fills_remaining_slots_with_unique_native_hits(
+async def test_seasonal_folder_replaces_empty_subtags_with_generated_mixes(
     provider: LastFMRecommendationsEnhancedProvider,
     monkeypatch: pytest.MonkeyPatch,
-    tag_count: int,
-    mix_count: int,
-    hit_count: int,
+    has_main: bool,
     has_providers: bool,
 ) -> None:
-    """Fill up to twelve slots in tag order without staging native playlists as mixes."""
+    """Shuffle only subtags and stage playable mixes with their own covers."""
     recipes = [PlaylistSpec("mix-0", "Weihnachten", tag="weihnachten")] + [
-        PlaylistSpec(f"mix-{rank}", f"Tag {rank}", tag=f"tag {rank}")
-        for rank in range(1, tag_count)
+        PlaylistSpec(f"mix-{rank}", f"Tag {rank}", tag=f"tag {rank}") for rank in range(1, 15)
     ]
     native = [
         Playlist(
@@ -207,27 +203,40 @@ async def test_seasonal_folder_fills_remaining_slots_with_unique_native_hits(
                 )
             },
         )
-        for rank in range(hit_count)
+        for rank in range(15)
     ]
-    track = Track(item_id="track", provider="music--1", name="Track", provider_mappings=set())
+    track = Track(
+        item_id="track",
+        provider="music--1",
+        name="Track",
+        position=42,
+        provider_mappings={
+            ProviderMapping(item_id="track", provider_domain="music", provider_instance="music--1")
+        },
+    )
     collections = Mock(spec=LastFMCollections)
     collections.get_playlist_specs = AsyncMock(return_value=recipes)
     collections.get_playlist_tracks = AsyncMock(
-        side_effect=[[track]] * mix_count + [MediaNotFoundError] * (tag_count - mix_count)
+        side_effect=[[track] if has_main else MediaNotFoundError]
     )
     provider.mass.music.get_unique_providers.return_value = ["music--1"] if has_providers else []
-    unavailable = Playlist(
-        item_id="unavailable", provider="music--1", name="Unavailable", provider_mappings=set()
-    )
     search = AsyncMock(
         side_effect=[
-            SearchResults(
-                playlists=UniqueList([unavailable, *native[index::tag_count], *native[:1]])
-            )
-            for index in range(tag_count)
+            SearchResults(),
+            SearchResults(playlists=UniqueList([native[0]])),
+            *(
+                SearchResults(playlists=UniqueList([native[0], native[rank]]))
+                for rank in range(1, 13)
+            ),
         ]
     )
     provider.mass.music.search = search
+    unavailable = Track(
+        item_id="missing", provider="music--1", name="Missing", provider_mappings=set()
+    )
+    source_tracks = AsyncMock(side_effect=[[unavailable], *([[track, track]] * 12)])
+    provider.mass.music.playlists.tracks = source_tracks
+    monkeypatch.setattr(provider_module, "shuffle", list.reverse)
     cover = AsyncMock()
     monkeypatch.setattr(provider, "_set_playlist_cover", cover)
     snapshot: dict[str, tuple[Playlist, list[Track]]] = {}
@@ -235,18 +244,32 @@ async def test_seasonal_folder_fills_remaining_slots_with_unique_native_hits(
     folder = await provider._build_seasonal_folder(collections, snapshot)
 
     assert folder.item_id == SEASONAL_PLAYLIST_FOLDER
-    assert folder.items == [
-        *(playlist for playlist, _tracks in snapshot.values()),
-        *native[: 12 - mix_count],
+    collections.get_playlist_tracks.assert_awaited_once_with("mix-0")
+    subtag_count = 12 - int(has_main) if has_providers else 0
+    expected_ids = (["mix-0"] if has_main else []) + [
+        f"mix-{rank}" for rank in range(12, 12 - subtag_count, -1)
     ]
-    assert list(snapshot) == [recipe.item_id for recipe in recipes[:mix_count]]
-    assert search.await_count == (tag_count if has_providers else 0)
-    assert cover.await_count == mix_count
+    assert list(snapshot) == expected_ids
+    assert folder.items == [playlist for playlist, _tracks in snapshot.values()]
+    assert all(playlist.provider == provider.instance_id for playlist in folder.items)
+    expected_tags = (
+        [f"tag {rank}" for rank in range(14, 12 - subtag_count, -1)] if has_providers else []
+    )
+    assert [entry.args[0] for entry in search.await_args_list] == expected_tags
+    assert [entry.args[0] for entry in source_tracks.await_args_list] == (
+        [str(rank) for rank in range(subtag_count + 1)] if has_providers else []
+    )
+    assert all(
+        [item.position for item in snapshot[item_id][1]] == [1]
+        for item_id in expected_ids
+        if item_id != "mix-0"
+    )
+    assert track.position == 42
     assert [entry.kwargs for entry in cover.await_args_list] == [
-        {"season_seed": "weihnachten", "color_index": index} for index in range(mix_count)
+        {"season_seed": "weihnachten", "color_index": index} for index in range(len(expected_ids))
     ]
     assert all(
-        call.kwargs == {"media_types": [MediaType.PLAYLIST], "limit": 12, "providers": ["music--1"]}
+        call.kwargs == {"media_types": [MediaType.PLAYLIST], "limit": 3, "providers": ["music--1"]}
         for call in search.await_args_list
     )
 

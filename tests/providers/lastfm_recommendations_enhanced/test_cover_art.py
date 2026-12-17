@@ -3,11 +3,15 @@
 from collections import Counter
 from io import BytesIO
 from random import Random
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
+from music_assistant.providers.lastfm_recommendations_enhanced import cover_art
 from music_assistant.providers.lastfm_recommendations_enhanced.cover_art import (
+    _SEASONAL_SYMBOLS,
+    _SHARED_SEASONAL_SYMBOLS,
     CANVAS_SIZE,
     PLACEHOLDER_COLORS,
     TOP_INSET_HEIGHT,
@@ -145,7 +149,7 @@ def test_cover_has_four_real_tiles_and_listenbrainz_title_inset() -> None:
 @pytest.mark.parametrize("is_dark", [False, True])
 def test_seasonal_cover_uses_two_title_lines_and_stars(title: str, is_dark: bool) -> None:
     """Keep the heading and graphic separate on a square PNG without external art."""
-    payload = build_circle_with_motifs_cover_png(title, season_seed="weihnachten", is_dark=is_dark)
+    payload = build_circle_with_motifs_cover_png(title, season_seed="christmas", is_dark=is_dark)
     with Image.open(BytesIO(payload)) as cover:
         assert cover.size == (CANVAS_SIZE, CANVAS_SIZE)
         assert cover.format == "PNG"
@@ -167,7 +171,7 @@ def test_seasonal_portrait_keeps_original_color_and_has_variable_surrounding_mot
         for is_dark in (False, True):
             payload = build_circle_with_motifs_cover_png(
                 "Christmas Jazz",
-                season_seed="weihnachten",
+                season_seed="christmas",
                 portrait=portrait,
                 color_index=color_index,
                 layout_seed=color_index,
@@ -216,24 +220,24 @@ def test_seasonal_motif_layout_ignores_title_text_with_same_heading_bounds() -> 
 
 
 def test_seasonal_cover_motif_depends_on_seed_not_title() -> None:
-    """Distinguish seasonal motifs while keeping the shared spring and Christmas star."""
-    motifs = {}
-    for seed in ("weihnachten", "new year", "winter", "spring", "summer", "autumn", "halloween"):
-        payload = build_circle_with_motifs_cover_png("Jazz Mix", season_seed=seed, layout_seed=7)
+    """Vary the decoration across seeds while keeping it two-tone."""
+    motifs = set()
+    for seed in range(4):
+        payload = build_circle_with_motifs_cover_png(
+            "Jazz Mix", season_seed="spring", layout_seed=seed
+        )
         with (
             Image.open(BytesIO(payload)) as cover,
             cover.crop((0, 550, CANVAS_SIZE, CANVAS_SIZE)) as decoration,
         ):
-            assert decoration.getcolors(maxcolors=2) is not None
             assert len(decoration.getcolors(maxcolors=2) or ()) == 2
-            motifs[seed] = decoration.tobytes()
-    assert motifs["spring"] == motifs["weihnachten"]
-    assert len(set(motifs.values())) == 6
+            motifs.add(decoration.tobytes())
+    assert len(motifs) == 4
 
 
 @pytest.mark.parametrize("has_portrait", [False, True])
 @pytest.mark.parametrize(
-    "seed", ["weihnachten", "new year", "winter", "spring", "summer", "autumn", "halloween"]
+    "seed", ["christmas", "new year", "winter", "spring", "summer", "autumn", "halloween"]
 )
 def test_seasonal_motifs_keep_clear_of_title_portrait_and_edges(
     seed: str, has_portrait: bool
@@ -267,31 +271,24 @@ def test_seasonal_motifs_keep_clear_of_title_portrait_and_edges(
             with motifs.crop((start, 0, end, CANVAS_SIZE)) as zone:
                 assert zone.getbbox() is not None
         if has_portrait:
-            with content.crop((0, 520, CANVAS_SIZE, CANVAS_SIZE)) as photo:
-                photo_bounds = photo.getbbox()
-            assert photo_bounds is not None
-            with motifs.crop(
-                (
-                    photo_bounds[0] - 36,
-                    520 + photo_bounds[1] - 36,
-                    photo_bounds[2] + 36,
-                    CANVAS_SIZE,
-                )
-            ) as photo_clearance:
-                assert photo_clearance.getbbox() is None
+            with Image.new("RGB", base.size) as photo_clearance:
+                ImageDraw.Draw(photo_clearance).ellipse((174, 509, 1026, 1361), fill="white")
+                with ImageChops.multiply(motifs, photo_clearance) as overlap:
+                    assert overlap.getbbox() is None
 
 
-@pytest.mark.parametrize(("title_bottom", "count"), [(180, 3), (400, 2)])
-def test_seasonal_motifs_skip_zones_below_minimum_size(title_bottom: int, count: int) -> None:
-    """Keep motifs readable by skipping a cramped zone rather than shrinking its icon."""
-    motifs = _scattered_motif_layout(
-        Random(7),  # noqa: S311
-        title_bottom=title_bottom,
-        has_single_title_line=count == 3,
-        has_portrait=True,
-    )
-    assert len(motifs) == count
-    assert all(radius >= 54 for _, radius in motifs)
+@pytest.mark.parametrize(("title_bottom", "count"), [(180, 3), (400, 3), (420, 3), (460, 2)])
+def test_seasonal_motifs_retry_without_shrinking(title_bottom: int, count: int) -> None:
+    """Recover a third motif around the portrait when the middle strip is too short."""
+    for seed in range(100):
+        motifs = _scattered_motif_layout(
+            Random(seed),  # noqa: S311
+            title_bottom=title_bottom,
+            has_single_title_line=title_bottom == 180,
+            has_portrait=True,
+        )
+        assert len(motifs) == count
+        assert all(radius >= 54 for _, radius in motifs)
 
 
 @pytest.mark.parametrize("has_portrait", [True, False])
@@ -300,7 +297,7 @@ def test_single_line_cover_motifs_can_use_the_extra_space(has_portrait: bool) ->
     title = "METAL"
     payload = build_circle_with_motifs_cover_png(
         title,
-        season_seed="weihnachten",
+        season_seed="christmas",
         portrait=image_bytes("red") if has_portrait else None,
         layout_seed=7,
     )
@@ -320,34 +317,69 @@ def test_single_line_cover_motifs_can_use_the_extra_space(has_portrait: bool) ->
         assert 230 + motif_bounds[1] - heading_bounds[3] >= 80
 
 
+def test_seasonal_symbol_pools() -> None:
+    """Keep the seasonal and common selections explicit, without duplicate weighting."""
+    assert _SHARED_SEASONAL_SYMBOLS == ("\ue405", "\uf09a", "\uf31d", None)
+    assert _SEASONAL_SYMBOLS == {
+        "spring": ("\ueb4c", "\ue406", "\uea35", "\ue81a", "\ue123"),
+        "summer": ("\ue81a", "\ue515", "\uea69"),
+        "autumn": ("\uf15c", "\uf8ca", "\uefd8", "\uf34f"),
+        "halloween": ("\uf34f",),
+        "winter": ("\ued5b", "\ueb3b", "\ue513", "\ue512"),
+        "christmas": ("\ued5b", "\ueb3b", "\uef91"),
+        "new year": ("\uea65",),
+    }
+
+
+def test_seasonal_cover_repeats_one_motif_across_both_themes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeat a single pool choice in each position and keep it across themes."""
+    draw_motif = Mock()
+    monkeypatch.setattr(cover_art, "_draw_seasonal_motif", draw_motif)
+    selected = set()
+    for seed in range(4):
+        draw_motif.reset_mock()
+        for is_dark in (False, True):
+            build_circle_with_motifs_cover_png(
+                "Jazz Mix", season_seed="spring", layout_seed=seed, is_dark=is_dark
+            )
+        assert draw_motif.call_count == 6
+        motifs = {call.args[1] for call in draw_motif.call_args_list}
+        assert len(motifs) == 1
+        selected.update(motifs)
+    assert len(selected) > 1
+
+
 @pytest.mark.parametrize(
-    ("seed", "glyph"),
-    [
-        ("new year", "\uf09a"),
-        ("summer", "\ue81a"),
-        ("autumn", "\uf15c"),
-        ("halloween", "\uf31d"),
-    ],
+    "glyph",
+    sorted(
+        {glyph for pool in _SEASONAL_SYMBOLS.values() for glyph in pool}
+        | {glyph for glyph in _SHARED_SEASONAL_SYMBOLS if glyph is not None}
+    ),
 )
-def test_seasonal_motif_uses_requested_material_symbol(seed: str, glyph: str) -> None:
+def test_seasonal_motif_uses_requested_material_symbol(glyph: str) -> None:
     """Use the expected glyph rather than a substitute or missing-glyph outline."""
     center = (128, 128)
     radius = 96
-    font = _load_material_font(2 * radius)
+    font = _load_material_font(2 * radius, optical_size=24)
     assert bytes(font.getmask(glyph)) != bytes(font.getmask("\uffff"))
+    if glyph == "\uf09a":
+        outline = ImageFont.truetype(font.path, size=2 * radius)
+        outline.set_variation_by_axes([0, 0, 24, 400])
+        assert bytes(font.getmask(glyph)) != bytes(outline.getmask(glyph))
     with Image.new("1", (256, 256)) as actual, Image.new("1", (256, 256)) as expected:
-        _draw_seasonal_motif(ImageDraw.Draw(actual), seed, center, radius, "white")
+        _draw_seasonal_motif(ImageDraw.Draw(actual), glyph, center, radius, "white")
         ImageDraw.Draw(expected).text(center, glyph, font=font, anchor="mm", fill="white")
         assert actual.tobytes() == expected.tobytes()
 
 
-def test_spring_uses_christmas_sparkle_shape() -> None:
-    """Use the same custom sparkle silhouette in both seasons."""
-    with Image.new("1", (256, 256)) as spring, Image.new("1", (256, 256)) as christmas:
-        _draw_seasonal_motif(ImageDraw.Draw(spring), "spring", (128, 128), 96, "white")
-        _draw_seasonal_motif(ImageDraw.Draw(christmas), "christmas", (128, 128), 96, "white")
-        assert spring.getbbox() is not None
-        assert spring.tobytes() == christmas.tobytes()
+def test_shared_sparkle_preserves_the_drawn_shape() -> None:
+    """Use the existing four-point silhouette for the one non-font motif."""
+    with Image.new("1", (256, 256)) as sparkle:
+        _draw_seasonal_motif(ImageDraw.Draw(sparkle), None, (128, 128), 96, "white")
+        assert sparkle.getbbox() == (32, 32, 225, 225)
+        assert sparkle.getpixel((170, 170)) == 0
 
 
 def _contains_neutral_title_ink(region: Image.Image, is_dark: bool) -> bool:

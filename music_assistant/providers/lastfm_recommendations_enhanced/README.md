@@ -57,11 +57,11 @@ Additional languages use the same nested JSON structure in
 The local files are not included in the central English translation catalog.
 Mood mixes use server-rendered, text-free pictograms with a distinct color pair
 for each mood. Their covers are independent of the UI language and track artwork.
-The bundled font is a 14-glyph subset of [Google Material Symbols Outlined](https://github.com/google/material-design-icons)
+The bundled font is a 29-codepoint subset of [Google Material Symbols Outlined](https://github.com/google/material-design-icons/tree/master/variablefont)
 (Copyright 2026 Google LLC, Apache License 2.0), extracted with fontTools from
-`material_symbols_icons` 4.2960.0. The contours and variation data are unchanged.
-The renderer uses the former Mashin settings: `FILL=1`, `wght=400`, `opsz=48`,
-and `GRAD=0`. The Apache 2.0 license is included in the repository's `LICENSE`.
+the upstream variable font. Both use `FILL=1`, `wght=400`, and `GRAD=0`.
+Mood covers use `opsz=48`; seasonal motifs use `opsz=24`.
+The Apache 2.0 license is included in the repository's `LICENSE`.
 Featuring mixes use `Ft. <lead artist>` as the cover heading. The lead portrait
 rises above two smaller circular portraits of other artists in the mix, with no
 motifs. Background-colored borders separate the overlapping portraits.
@@ -73,10 +73,12 @@ Mashin selects the thumbnail for its active theme through the standard image
 proxy. Other clients can continue using the first thumbnail. Both files are
 generated on recommendation refresh and retained together.
 Seasonal tag mixes scatter motifs of different sizes around a round artist
-portrait cropped by the lower edge when artwork is available. Christmas and
-spring use custom sparkles, and winter uses snowflakes. The other seasons use
-Material Symbols: Star for New Year, Sunny for summer, Cloud for autumn, and
-Star Shine for Halloween.
+portrait cropped by the lower edge when artwork is available. Each cover repeats
+one randomly selected motif from its seasonal pool, shared across both themes.
+All seasons include Music Note, Star, Star Shine, and the custom four-point
+sparkle. The sparkle is the only motif drawn without a font glyph.
+If the third motif does not fit above the portrait, the layout tries positions
+around its shoulders without reducing the minimum icon size or clearance.
 
 ## Folders and Selection Logic
 

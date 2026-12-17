@@ -3,7 +3,7 @@
 from colorsys import hls_to_rgb, rgb_to_hls
 from functools import lru_cache
 from io import BytesIO
-from math import cos, isqrt, pi, sin
+from math import isqrt
 from pathlib import Path
 from random import Random
 
@@ -13,6 +13,8 @@ CANVAS_SIZE = 1200
 _MOTIF_GAP = 36
 _MIN_MOTIF_RADIUS = 54
 _TITLE_MOTIF_GAP = 80
+_MOTIF_PADDING = 8
+_MOTIF_PLACEMENT_ATTEMPTS = 64
 
 TOP_INSET_HEIGHT = 240
 PLACEHOLDER_COLORS = ("#2C2C2C", "#1F1F1F", "#151515", "#080808")
@@ -142,13 +144,16 @@ def build_circle_with_motifs_cover_png(
         if portrait is not None:
             _paste_bottom_circle(canvas, portrait, accent_color=foreground)
         draw.fontmode = "1"
-        for center, radius in _scattered_motif_layout(
+        positions = _scattered_motif_layout(
             layout,
             title_bottom=title_bottom,
             has_single_title_line=len(lines) == 1,
             has_portrait=portrait is not None,
-        ):
-            _draw_seasonal_motif(draw, season_seed, center, radius, foreground)
+        )
+        if symbols := _SEASONAL_SYMBOLS.get(season_seed):
+            glyph = layout.choice((*symbols, *_SHARED_SEASONAL_SYMBOLS))
+            for center, radius in positions:
+                _draw_seasonal_motif(draw, glyph, center, radius, foreground)
         canvas.save(buffer, format="PNG", optimize=True)
         return buffer.getvalue()
 
@@ -351,35 +356,80 @@ def _scattered_motif_layout(
         (350, middle_top, CANVAS_SIZE - 350, middle_bottom),
     )
     motifs = []
-    # Account for the snowflake's stroke extending beyond its nominal radius.
-    stroke_padding = 8
     for (left, top, right, bottom), radius_cap in zip(zones, radius_caps, strict=True):
-        radius_limit = min(radius_cap, (min(right - left, bottom - top) - 1) // 2 - stroke_padding)
+        radius_limit = min(radius_cap, (min(right - left, bottom - top) - 1) // 2 - _MOTIF_PADDING)
         if radius_limit < _MIN_MOTIF_RADIUS:
             continue
         radius = layout.randint(_MIN_MOTIF_RADIUS, radius_limit)
-        extent = radius + stroke_padding
+        extent = radius + _MOTIF_PADDING
         center = (
             layout.randint(left + extent, right - extent - 1),
             layout.randint(top + extent, bottom - extent - 1),
         )
         motifs.append((center, radius))
+    if has_portrait and len(motifs) == 2:
+        if fallback := _retry_middle_motif(layout, motif_top, side_right, motifs):
+            motifs.append(fallback)
     return motifs
 
 
+def _retry_middle_motif(
+    layout: Random,
+    motif_top: int,
+    side_right: int,
+    motifs: list[tuple[tuple[int, int], int]],
+) -> tuple[tuple[int, int], int] | None:
+    """Try the space along the upper shoulders of the circular portrait."""
+    portrait_radius = _BOTTOM_CIRCLE_DIAMETER // 2
+    portrait_x = _BOTTOM_CIRCLE_LEFT + portrait_radius
+    portrait_y = _BOTTOM_CIRCLE_TOP + portrait_radius
+    clearance = portrait_radius + _MOTIF_GAP + 3
+    radius = _MIN_MOTIF_RADIUS
+    extent = radius + _MOTIF_PADDING
+    min_x = side_right + extent + 1
+    min_y = motif_top + extent
+    for attempt in range(_MOTIF_PLACEMENT_ATTEMPTS + 2):
+        if attempt < _MOTIF_PLACEMENT_ATTEMPTS:
+            center_x = layout.randint(min_x, 350)
+            if layout.getrandbits(1):
+                center_x = CANVAS_SIZE - center_x
+            center_y = min_y + layout.randrange(extent)
+        else:
+            center_x = min_x if attempt == _MOTIF_PLACEMENT_ATTEMPTS else CANVAS_SIZE - min_x
+            center_y = min_y
+        distance_x = max(0, abs(center_x - portrait_x) - extent)
+        distance_y = max(0, abs(center_y - portrait_y) - extent)
+        if distance_x**2 + distance_y**2 < clearance**2:
+            continue
+        if any(
+            max(abs(center_x - other_x), abs(center_y - other_y))
+            <= extent + other_radius + _MOTIF_PADDING
+            for (other_x, other_y), other_radius in motifs
+        ):
+            continue
+        return (center_x, center_y), radius
+    return None
+
+
+_WINTER_SYMBOLS = ("\ued5b", "\ueb3b")
+_SHARED_SEASONAL_SYMBOLS = ("\ue405", "\uf09a", "\uf31d", None)
 _SEASONAL_SYMBOLS = {
-    "new year": "\uf09a",
-    "summer": "\ue81a",
-    "autumn": "\uf15c",
-    "halloween": "\uf31d",
+    "spring": ("\ueb4c", "\ue406", "\uea35", "\ue81a", "\ue123"),
+    "summer": ("\ue81a", "\ue515", "\uea69"),
+    "autumn": ("\uf15c", "\uf8ca", "\uefd8", "\uf34f"),
+    "halloween": ("\uf34f",),
+    "winter": (*_WINTER_SYMBOLS, "\ue513", "\ue512"),
+    "christmas": (*_WINTER_SYMBOLS, "\uef91"),
+    "new year": ("\uea65",),
 }
 
 
 def _draw_seasonal_motif(
-    draw: ImageDraw.ImageDraw, season_seed: str, center: tuple[int, int], radius: int, color: str
+    draw: ImageDraw.ImageDraw, glyph: str | None, center: tuple[int, int], radius: int, color: str
 ) -> None:
-    if glyph := _SEASONAL_SYMBOLS.get(season_seed):
-        draw.text(center, glyph, font=_load_material_font(2 * radius), fill=color, anchor="mm")
+    if glyph is not None:
+        font = _load_material_font(2 * radius, optical_size=24)
+        draw.text(center, glyph, font=font, fill=color, anchor="mm")
         return
 
     center_x, center_y = center
@@ -387,36 +437,19 @@ def _draw_seasonal_motif(
     def point(horizontal: float, vertical: float) -> tuple[float, float]:
         return center_x + radius * horizontal, center_y + radius * vertical
 
-    def stroke(points: list[tuple[float, float]]) -> None:
-        draw.line([point(*position) for position in points], fill=color, width=max(2, radius // 9))
-
-    match season_seed:
-        case "weihnachten" | "christmas" | "spring":
-            draw.polygon(
-                [
-                    point(0, -1),
-                    point(0.23, -0.23),
-                    point(1, 0),
-                    point(0.23, 0.23),
-                    point(0, 1),
-                    point(-0.23, 0.23),
-                    point(-1, 0),
-                    point(-0.23, -0.23),
-                ],
-                fill=color,
-            )
-        case "winter":
-            for index in range(6):
-                angle = index * pi / 3
-                horizontal, vertical = cos(angle), sin(angle)
-                stroke([(0, 0), (horizontal, vertical)])
-                stroke(
-                    [
-                        (horizontal * 0.78 - vertical * 0.24, vertical * 0.78 + horizontal * 0.24),
-                        (horizontal * 0.5, vertical * 0.5),
-                        (horizontal * 0.78 + vertical * 0.24, vertical * 0.78 - horizontal * 0.24),
-                    ]
-                )
+    draw.polygon(
+        [
+            point(0, -1),
+            point(0.23, -0.23),
+            point(1, 0),
+            point(0.23, 0.23),
+            point(0, 1),
+            point(-0.23, 0.23),
+            point(-1, 0),
+            point(-0.23, -0.23),
+        ],
+        fill=color,
+    )
 
 
 def _wrap_title_if_needed(
@@ -494,7 +527,7 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 
 
 @lru_cache(maxsize=32)
-def _load_material_font(size: int) -> ImageFont.FreeTypeFont:
+def _load_material_font(size: int, *, optical_size: int = 48) -> ImageFont.FreeTypeFont:
     font = ImageFont.truetype(Path(__file__).with_name("material_mood_symbols.ttf"), size=size)
-    font.set_variation_by_axes([1, 0, 48, 400])
+    font.set_variation_by_axes([1, 0, optical_size, 400])
     return font

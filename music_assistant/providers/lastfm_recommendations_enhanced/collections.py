@@ -64,28 +64,149 @@ ARTIST_PLAYLIST_RANDOM_POOL_LIMIT = 25
 
 
 def seasonal_tags(today: date) -> tuple[str, ...]:
-    """Use local calendar dates; short occasions take priority over the season."""
+    """Return the Last.fm main tag followed by curated provider playlist searches."""
     month_day = (today.month, today.day)
     if month_day >= (12, 27) or month_day <= (1, 3):
-        return ("new year", "new years eve", "eurodance")
-    if today.month == 12 or month_day <= (1, 6):
+        outgoing_year = today.year - (today.month == 1)
         return (
-            "weihnachten",
+            "new year",
+            f"new year hits {outgoing_year}",
+            "new years eve party",
+            "silvester hits",
+            "deutsche silvester hits",
+            "midnight countdown",
+            "disco party",
+            "eurodance party",
+            "dancefloor classics",
+            "party anthems",
+            "90s dance party",
+            "2000s party hits",
+            "80s dance party",
+            "funk party",
+            "party schlager",
+            "latin dance party",
+            "new year chillout",
+        )
+    if today.month == 12 or month_day <= (1, 6):
+        christmas_year = today.year - (today.month == 1)
+        return (
             "christmas",
+            f"christmas hits {christmas_year}",
+            "christmas classics",
             "christmas carols",
             "instrumental christmas",
             "christmas jazz",
             "christmas soul",
+            "deutsche weihnachtslieder",
+            "deutsche weihnachts hits",
+            "christmas pop",
+            "acoustic christmas",
+            "christmas piano",
+            "country christmas",
+            "christmas rock",
+            "christmas swing",
+            "choir christmas",
+            "vintage christmas",
         )
     if (10, 15) <= month_day <= (10, 31):
-        return ("halloween", "horror soundtrack", "halloween party", "horror punk")
+        return (
+            "halloween",
+            f"halloween hits {today.year}",
+            "deutsche halloween hits",
+            "horror soundtrack",
+            "halloween party",
+            "horror punk",
+            "gothic rock",
+            "darkwave",
+            "witch house",
+            "spooky jazz",
+            "haunted house music",
+            "halloween classical",
+            "spooky indie",
+            "halloween metal",
+            "dark synthwave",
+            "spooky surf rock",
+            "halloween oldies",
+        )
     if 3 <= today.month <= 5:
-        return ("spring", "springtime", "sunshine pop")
+        return (
+            "spring",
+            f"spring hits {today.year}",
+            "deutscher fr\u00fchlingsmix",
+            "spring indie",
+            "spring acoustic",
+            "feel good soul",
+            "sunshine pop",
+            "spring jazz",
+            "spring classical",
+            "spring road trip",
+            "garden party",
+            "picnic folk",
+            "spring bossa nova",
+            "spring piano",
+            "spring morning",
+            "spring rain",
+            "spring indie pop",
+        )
     if 6 <= today.month <= 8:
-        return ("summer", "surf rock", "tropical house")
+        return (
+            "summer",
+            f"summer hits {today.year}",
+            "deutsche sommer hits",
+            "summer hits",
+            "beach party",
+            "summer road trip",
+            "surf rock",
+            "tropical house",
+            "summer sunset",
+            "summer reggae",
+            "summer reggaeton",
+            "summer disco",
+            "summer indie",
+            "summer acoustic",
+            "summer jazz",
+            "summer festival",
+            "poolside chill",
+        )
     if 9 <= today.month <= 11:
-        return ("autumn", "autumnal", "rainy day")
-    return ("winter", "winter ambient", "winter music")
+        return (
+            "autumn",
+            f"autumn hits {today.year}",
+            "deutscher herbstmix",
+            "autumn indie folk",
+            "rainy day jazz",
+            "cozy autumn",
+            "autumn acoustic",
+            "autumn piano",
+            "autumn classical",
+            "fall road trip",
+            "autumn lo fi",
+            "autumn soul",
+            "autumn ambient",
+            "autumn singer songwriter",
+            "fall coffeehouse",
+            "foggy morning",
+            "autumn blues",
+        )
+    return (
+        "winter",
+        f"winter hits {today.year}",
+        "deutscher wintermix",
+        "winter jazz",
+        "snow day indie",
+        "winter piano",
+        "winter ambient",
+        "winter folk",
+        "winter classical",
+        "winter lo fi",
+        "winter acoustic",
+        "winter soundtracks",
+        "winter soul",
+        "winter blues",
+        "winter post rock",
+        "snowy morning",
+        "winter cabin",
+    )
 
 
 class LastFMCollections:
