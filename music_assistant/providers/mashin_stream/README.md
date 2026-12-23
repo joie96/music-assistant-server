@@ -3,6 +3,7 @@
 Connects Mashin clients to Music Assistant (MA) through token-free LAN Control and Audio
 WebSockets. Each device has its own MA player and queue, with a stable identity across
 reconnects and server restarts. One provider instance serves multiple independent devices.
+The provider registers a stable device protocol; MA owns the attached player and queue.
 
 This provider is under development and is not yet production-ready. The
 [V3 contract](doc/contract.md) defines the protocol and required acceptance tests.

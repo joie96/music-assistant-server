@@ -29,7 +29,8 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.player import Player
+
+    from .player import MashinStreamPlayer
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +50,7 @@ class PlaybackContext:
 class MAAdapter:
     """Keep MA API dependencies and processing ownership in one place."""
 
-    def __init__(self, mass: MusicAssistant, player: Player) -> None:
+    def __init__(self, mass: MusicAssistant, player: MashinStreamPlayer) -> None:
         """Bind the adapter to the one stable player."""
         self.mass = mass
         self.player = player
@@ -80,8 +81,8 @@ class MAAdapter:
             or item.media_type != MediaType.TRACK
             or not item.duration
             or not item.available
-            or self.player.state.group_members
-            or media.source_id != self.player.player_id
+            or self.player.is_grouped
+            or media.source_id != self.player.queue_id
             or self.mass.streams.get_crossfade_mode(data.queue) != CrossfadeMode.DISABLED
             or overlay_active(data.queue)
             or item.extra_attributes.get("playback_speed", 1.0) != 1.0
@@ -104,8 +105,8 @@ class MAAdapter:
                     item.media_type if item is not None else None,
                     item.duration if item is not None else None,
                     item.available if item is not None else None,
-                    bool(self.player.state.group_members),
-                    media.source_id == self.player.player_id,
+                    self.player.is_grouped,
+                    media.source_id == self.player.queue_id,
                     self.mass.streams.get_crossfade_mode(data.queue) if data is not None else None,
                     overlay_active(data.queue) if data is not None else None,
                     item.extra_attributes.get("playback_speed", 1.0) if item is not None else None,
@@ -137,7 +138,7 @@ class MAAdapter:
     async def capture_next(self, media: PlayerMedia, current: PlaybackContext) -> PlaybackContext:
         """Resolve missing details for the authorized MA successor and capture its context."""
         if (
-            media.source_id != self.player.player_id
+            media.source_id != self.player.queue_id
             or media.source_id != current.queue_id
             or media.queue_session_id != current.session_id
             or not self.valid(current)
@@ -189,11 +190,12 @@ class MAAdapter:
         data = self.mass.player_queues.queue_data_or_none(context.queue_id)
         if (
             data is None
+            or context.queue_id != self.player.queue_id
             or data.session_id != context.session_id
             or not context.item.available
             or self.mass.player_queues.get_item(context.queue_id, context.queue_item_id)
             is not context.item
-            or self.player.state.group_members
+            or self.player.is_grouped
         ):
             return False
         if successor_of is not None:

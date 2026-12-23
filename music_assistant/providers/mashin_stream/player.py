@@ -10,7 +10,7 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import DeviceInfo
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
-from music_assistant.models.player import Player
+from music_assistant.models.player_protocol import PlayerProtocol
 
 from .wire import ProtocolViolation, integer
 
@@ -22,14 +22,18 @@ if TYPE_CHECKING:
     from .provider import MashinStreamDevice, MashinStreamProvider
 
 
-class MashinStreamPlayer(Player):
+class MashinStreamPlayer(PlayerProtocol):
     """One stable player belonging to its registered device, never to a socket."""
 
     def __init__(
-        self, provider: MashinStreamProvider, device: MashinStreamDevice, player_id: str, name: str
+        self,
+        provider: MashinStreamProvider,
+        device: MashinStreamDevice,
+        protocol_id: str,
+        name: str,
     ) -> None:
         """Initialize a non-groupable, event-driven player."""
-        super().__init__(provider, player_id)
+        super().__init__(provider, protocol_id)
         self.device = device
         self._attr_name = name
         self._attr_device_info = DeviceInfo(
@@ -49,6 +53,24 @@ class MashinStreamPlayer(Player):
         self._attr_active_source: str | None = None
         self._attr_elapsed_time: float = 0.0
         self.buffering = False
+
+    @property
+    def player_id(self) -> str:
+        """Return the attached player ID, or the protocol ID for detached diagnostics."""
+        return self.player.player_id if self.player is not None else self.protocol_id
+
+    @property
+    def queue_id(self) -> str:
+        """Return the attached player's queue ID on both legacy and current MA."""
+        queues = self.mass.player_queues
+        if not hasattr(queues, "queue_id_for"):
+            return self.player_id
+        return queues.queue_id_for(self.player_id)
+
+    @property
+    def is_grouped(self) -> bool:
+        """Report grouping on the attached MA player, not on the protocol."""
+        return self.player is not None and bool(self.player.state.group_members)
 
     @property
     def corrected_elapsed_time(self) -> float | None:

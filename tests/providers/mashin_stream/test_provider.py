@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.providers.mashin_stream.adapter import MAAdapter, PlaybackContext
+    from music_assistant.providers.mashin_stream.player import MashinStreamPlayer
     from music_assistant.providers.mashin_stream.provider import (
         MashinStreamDevice,
         MashinStreamProvider,
@@ -75,14 +76,24 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
         self.mass.create_task.side_effect = asyncio.ensure_future
         self.mass.players.register = AsyncMock()
         self.mass.players.unregister = AsyncMock()
-        self.registered_players: dict[str, object] = {}
-        self.mass.players.register.side_effect = lambda player: self.registered_players.__setitem__(
-            player.player_id, player
-        )
-        self.mass.players.get_player.side_effect = self.registered_players.get
+        self.registered_protocols: dict[str, object] = {}
+
+        def attach(protocol: MashinStreamPlayer) -> None:
+            self.registered_protocols[protocol.protocol_id] = protocol
+            protocol.set_player(
+                Mock(player_id=f"player-{protocol.protocol_id}", state=Mock(group_members=[]))
+            )
+
+        self.mass.players.register.side_effect = attach
+        self.mass.players.get_protocol.side_effect = self.registered_protocols.get
         self.mass.player_queues.stop = AsyncMock()
+        self.mass.player_queues.queue_id_for.side_effect = lambda player_id: f"queue-{player_id}"
         del self.mass.config.get_raw_player_config_value
         self.disabled_players: set[str] = set()
+        self.mass.config.get_protocol_record.return_value = None
+        self.mass.config.get_base_protocol_config.side_effect = lambda protocol_id, provider: (
+            PlayerConfig({}, provider, protocol_id)
+        )
         self.mass.config.get_base_player_config.side_effect = lambda player_id, provider: (
             PlayerConfig({}, provider, player_id, enabled=player_id not in self.disabled_players)
         )
@@ -147,6 +158,8 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
         """Shared provider ownership does not imply shared player or transport state."""
         first, second = await self._device("desktop"), await self._device("phone")
         assert first.player.player_id != second.player.player_id
+        assert first.player.protocol_id != first.player.player_id
+        assert first.player.queue_id != first.player.player_id
         assert first.player.provider_id == second.player.provider_id
         assert first.session is not second.session
         assert first.session.buffer is not second.session.buffer
@@ -160,10 +173,29 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_player_is_not_registered(self) -> None:
         """Reject a player disabled in storage before it is registered with MA."""
         binding = DeviceBinding("desktop", "Desktop")
-        self.disabled_players.add(binding.player_id)
+        player_id = f"player-{binding.player_id}"
+        self.mass.config.get_protocol_record.return_value = {"player_id": player_id}
+        self.disabled_players.add(player_id)
         with pytest.raises(ProtocolViolation, match="Mashin player is disabled"):
             await self.provider._create_device(binding)
         self.mass.players.register.assert_not_awaited()
+
+    async def test_legacy_queue_uses_attached_player_id(self) -> None:
+        """MA 2.11.1 has no separate queue ID lookup."""
+        del self.mass.player_queues.queue_id_for
+        device = await self._device("desktop")
+        assert device.player.queue_id == device.player.player_id
+        assert device.player.queue_id != device.player.protocol_id
+        await device._local_stop()
+        self.mass.player_queues.stop.assert_awaited_once_with(device.player.player_id)
+
+    async def test_unattached_protocol_is_not_accepted(self) -> None:
+        """A successful register call is not enough to accept the handshake."""
+        self.mass.players.register.side_effect = None
+        with pytest.raises(ProtocolViolation, match="Mashin player was not attached"):
+            await self.provider.registry.register("desktop", "Desktop")
+        assert not self.provider.registry.devices
+        self.mass.subscribe.assert_not_called()
 
     async def test_player_commands_target_only_their_own_session(self) -> None:
         """A player's command must not flow through a provider-global session."""
@@ -287,8 +319,8 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
             await device._local_stop()
             return await connect(hello, send, revision)
 
-        async def stop(player_id: str) -> None:
-            assert player_id == device.player.player_id
+        async def stop(queue_id: str) -> None:
+            assert queue_id == device.player.queue_id
             assert device.player.available
 
         self.mass.player_queues.stop.side_effect = stop
@@ -331,7 +363,7 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
                 response = await asyncio.wait_for(control.receive_json(), 1)
                 assert response["type"] == "welcome"
                 assert observed == [True]
-                self.mass.player_queues.stop.assert_awaited_once_with(device.player.player_id)
+                self.mass.player_queues.stop.assert_awaited_once_with(device.player.queue_id)
 
     async def test_fallback_uses_own_queue_without_user_scopes(self) -> None:
         """LAN recovery can seek its player while retaining the requested pause."""
@@ -341,8 +373,8 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
         self.mass.player_queues.seek = AsyncMock()
         self.mass.player_queues.pause = AsyncMock()
         await device._fallback(42, True)
-        self.mass.player_queues.seek.assert_awaited_once_with(device.player.player_id, 42)
-        self.mass.player_queues.pause.assert_awaited_once_with(device.player.player_id)
+        self.mass.player_queues.seek.assert_awaited_once_with(device.player.queue_id, 42)
+        self.mass.player_queues.pause.assert_awaited_once_with(device.player.queue_id)
         self.disabled_players.add(device.player.player_id)
         with pytest.raises(web.HTTPForbidden):
             await device._check_connection(device.control_request)
@@ -562,14 +594,14 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
         await self.provider.unload()
         assert all(task.done() for task in tasks)
         assert self.provider.registry.closed
-        self.mass.players.unregister.assert_any_await(first.player.player_id)
-        self.mass.players.unregister.assert_any_await(second.player.player_id)
+        self.mass.players.unregister.assert_any_await(first.player.protocol_id)
+        self.mass.players.unregister.assert_any_await(second.player.protocol_id)
         self.provider.registry.devices.clear()
 
     async def test_old_cleanup_cannot_unregister_replacement_player(self) -> None:
         """A reloaded provider's player must survive a previous cleanup task."""
         device = await self._device("desktop")
-        self.registered_players[device.player.player_id] = object()
+        self.registered_protocols[device.player.protocol_id] = object()
         await device.unload()
         self.mass.players.unregister.assert_not_awaited()
 
@@ -602,7 +634,7 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
                 finish.set()
                 if device.cleanup_task is not None:
                     await asyncio.wait_for(device.cleanup_task, 1)
-        self.mass.players.unregister.assert_awaited_once_with(device.player.player_id)
+        self.mass.players.unregister.assert_awaited_once_with(device.player.protocol_id)
 
     async def test_missing_successor_is_refreshed_after_welcome_and_queue_updates(self) -> None:
         """A retained current item can recover a lost MA successor handover."""
@@ -775,8 +807,7 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
     async def test_capture_verbose_identifies_rejected_queue_context(self) -> None:
         """Rejected contexts log discriminating fields without exposing source URLs."""
         module = importlib.import_module("music_assistant.providers.mashin_stream.adapter")
-        player = Mock(player_id="mashin_test")
-        player.state.group_members = []
+        player = Mock(player_id="mashin_test", queue_id="mashin_test", is_grouped=False)
         player.logger = logging.getLogger("mashin.test.capture")
         adapter = module.MAAdapter(self.mass, player)
         media = Mock(source_id="mashin_test", queue_item_id="next_item", queue_session_id="session")
@@ -1103,8 +1134,7 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
         self, *, details_present: bool = False
     ) -> tuple[MAAdapter, PlayerMedia, PlaybackContext]:
         module = importlib.import_module("music_assistant.providers.mashin_stream.adapter")
-        player = Mock(player_id="mashin_test")
-        player.state.group_members = []
+        player = Mock(player_id="mashin_test", queue_id="mashin_test", is_grouped=False)
         adapter = module.MAAdapter(self.mass, player)
         media = Mock(source_id="mashin_test", queue_item_id="next_item", queue_session_id="session")
         current = module.PlaybackContext(

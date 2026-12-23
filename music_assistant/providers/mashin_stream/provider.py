@@ -136,7 +136,9 @@ class MashinStreamProvider(PlayerProvider):
         return self.mass.config.get_base_player_config(player_id, self.instance_id).enabled
 
     async def _create_device(self, binding: DeviceBinding) -> MashinStreamDevice:
-        if not self._is_player_enabled(binding.player_id):
+        record = self.mass.config.get_protocol_record(binding.player_id) or {}
+        player_id = record.get("player_id") or binding.player_id
+        if not self._is_player_enabled(player_id):
             raise ProtocolViolation("forbidden", "Mashin player is disabled")
         device = MashinStreamDevice(self, binding)
         registered = False
@@ -252,12 +254,14 @@ class MashinStreamDevice:
     async def register(self) -> None:
         """Register only this device's player and queue-event subscription."""
         await self.mass.players.register(self.player)
+        if self.player.player is None:
+            raise ProtocolViolation("forbidden", "Mashin player was not attached")
         self.player.logger.debug("Registered Mashin player %s", self.player.player_id)
         self.removers.append(
             self.mass.subscribe(
                 self._queue_changed,
                 (EventType.QUEUE_UPDATED, EventType.QUEUE_ITEMS_UPDATED),
-                self.player.player_id,
+                self.player.queue_id,
             )
         )
         self.session.start_workers()
@@ -287,7 +291,11 @@ class MashinStreamDevice:
 
     async def _check_connection(self, request: web.Request) -> None:
         self.provider.check_request(request)
-        if self.session.closed or not self.provider._is_player_enabled(self.player.player_id):
+        if (
+            self.session.closed
+            or self.player.player is None
+            or not self.provider._is_player_enabled(self.player.player_id)
+        ):
             raise web.HTTPForbidden
 
     async def _control_route(  # noqa: PLR0915
@@ -594,7 +602,8 @@ class MashinStreamDevice:
             self.provider.sockets.discard(socket)
 
     async def _local_stop(self) -> None:
-        await self.mass.player_queues.stop(self.player.player_id)
+        if self.player.player is not None:
+            await self.mass.player_queues.stop(self.player.queue_id)
 
     async def _fallback(self, position: int, paused: bool) -> None:
         if self.control_request is None or self.control_socket is None:
@@ -616,9 +625,9 @@ class MashinStreamDevice:
         self.player.logger.debug(
             "Seeking player %s to %s seconds (paused=%s)", self.player.player_id, position, paused
         )
-        await self.mass.player_queues.seek(self.player.player_id, position)
+        await self.mass.player_queues.seek(self.player.queue_id, position)
         if paused:
-            await self.mass.player_queues.pause(self.player.player_id)
+            await self.mass.player_queues.pause(self.player.queue_id)
 
     async def _after_welcome(self) -> None:
         epoch = self.session.epoch
@@ -636,7 +645,7 @@ class MashinStreamDevice:
                 data is not None
                 and data.queue.current_item is run.context.item
                 and run.context.item.available
-                and not self.player.state.group_members
+                and not self.player.is_grouped
             ):
                 return
             if (
@@ -726,6 +735,7 @@ class MashinStreamDevice:
         finally:
             await asyncio.gather(*list(self.retired_sockets.values()), return_exceptions=True)
             await asyncio.gather(*tasks, return_exceptions=True)
-            current = self.mass.players.get_player(self.player.player_id)
+            protocol_id = self.player.protocol_id
+            current = self.mass.players.get_protocol(protocol_id)
             if current is None or current is self.player:
-                await self.mass.players.unregister(self.player.player_id)
+                await self.mass.players.unregister(protocol_id)
