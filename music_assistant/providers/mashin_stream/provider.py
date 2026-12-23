@@ -132,8 +132,11 @@ class MashinStreamProvider(PlayerProvider):
     def _save_bindings(self, stored: str) -> None:
         self._update_setup_data("device_bindings", stored, immediate=True)
 
+    def _is_player_enabled(self, player_id: str) -> bool:
+        return self.mass.config.get_base_player_config(player_id, self.instance_id).enabled
+
     async def _create_device(self, binding: DeviceBinding) -> MashinStreamDevice:
-        if not self.mass.config.get_raw_player_config_value(binding.player_id, "enabled", True):
+        if not self._is_player_enabled(binding.player_id):
             raise ProtocolViolation("forbidden", "Mashin player is disabled")
         device = MashinStreamDevice(self, binding)
         registered = False
@@ -284,9 +287,7 @@ class MashinStreamDevice:
 
     async def _check_connection(self, request: web.Request) -> None:
         self.provider.check_request(request)
-        if self.session.closed or not self.mass.config.get_raw_player_config_value(
-            self.player.player_id, "enabled", True
-        ):
+        if self.session.closed or not self.provider._is_player_enabled(self.player.player_id):
             raise web.HTTPForbidden
 
     async def _control_route(  # noqa: PLR0915

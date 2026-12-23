@@ -31,9 +31,11 @@ from aiolibdatachannel import (
     StateChangeEvent,
     install_python_logger,
 )
+from music_assistant_models.errors import InsufficientPermissions
 
-from music_assistant.constants import MASS_LOGGER_NAME, SENDSPIN_SERVER_PORT, VERBOSE_LOG_LEVEL
-from music_assistant.controllers.streams.live_announcements import LIVE_ANNOUNCEMENT_ROUTE
+from music_assistant.constants import MASS_LOGGER_NAME, VERBOSE_LOG_LEVEL
+
+from . import CHANNEL_HTTP_PROXY, CHANNEL_SENDSPIN
 
 if TYPE_CHECKING:
     from aiolibdatachannel import DataChannel
@@ -51,6 +53,10 @@ DATA_CHANNEL_CHUNK_SIZE = 64 * 1024
 # Room a chunk frame's JSON envelope takes around its base64 payload: 60 bytes of fixed keys
 # plus the group, sequence and count numbers.
 DATA_CHANNEL_CHUNK_OVERHEAD = 128
+
+# aiohttp's default limit on the local WebSocket. It rejects a message of exactly this size,
+# so the cap is exclusive.
+DATA_CHANNEL_INBOUND_MAX_BYTES = 4 * 1024 * 1024
 
 # Preferred body chunk size on the dedicated http proxy channel. Raw binary needs no escaping,
 # so this sits close to libdatachannel's 256 KiB cap; the channel's negotiated limit still wins.
@@ -84,19 +90,18 @@ HTTP_PROXY_DROPPED_HEADERS: Final = frozenset(
     }
 )
 
-DEFAULT_SENDSPIN_URL = f"ws://localhost:{SENDSPIN_SERVER_PORT}/sendspin"
-
-# Labels of the data channels the gateway routes, next to the client's own API channel
-CHANNEL_SENDSPIN = "sendspin"
-CHANNEL_LIVE_ANNOUNCEMENT = "live_announcement"
-CHANNEL_HTTP_PROXY = "http_proxy"
+# Prefix of the labels that open a WebSocket route a plugin registered: ws:<name>:<unique id>
+CHANNEL_WEBSOCKET_PREFIX = "ws:"
 
 
 class _BridgeTarget(NamedTuple):
     """The local WebSocket a data channel label is bridged to."""
 
     url: str
-    on_first_message: Callable[[WebRTCSession, str], None] | None = None
+    # returns what to hold for as long as a channel is connected to the given local WebSocket
+    while_connected: (
+        Callable[[aiohttp.ClientWebSocketResponse], contextlib.AbstractContextManager[None]] | None
+    ) = None
 
 
 @dataclass
@@ -109,6 +114,20 @@ class _ServedChannel:
 
 
 @dataclass
+class _InboundChunkGroup:
+    """A client message still being reassembled from its chunk frames."""
+
+    group_id: int
+    count: int
+    data: bytearray = field(default_factory=bytearray)
+    next_seq: int = 0
+
+
+class _ChunkProtocolError(Exception):
+    """A client chunk frame broke the framing rules, so the session must end."""
+
+
+@dataclass
 class WebRTCSession:
     """Represents an active WebRTC session with a remote client."""
 
@@ -117,9 +136,10 @@ class WebRTCSession:
     # Main API channel (ma-api) - bridges to local MA WebSocket API
     data_channel: DataChannel | None = None
     local_ws: aiohttp.ClientWebSocketResponse | None = None
-    # Channels served by label (sendspin, live announcements, http proxy)
+    # Channels served by their full label.
     channels: dict[str, _ServedChannel] = field(default_factory=dict)
-    sendspin_player_id: str | None = None  # Extracted from first sendspin auth message
+    # Client message being reassembled from __chunk__ frames (one at a time, in order)
+    chunk_group: _InboundChunkGroup | None = None
 
 
 # Serves one incoming data channel for a session until that channel goes away.
@@ -151,7 +171,7 @@ class WebRTCGateway:
         {"urls": "stun:stun.cloudflare.com:3478"},
     ]
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         http_session: aiohttp.ClientSession,
         remote_id: str,
@@ -159,10 +179,14 @@ class WebRTCGateway:
         key_pem: str,
         signaling_url: str = "wss://signaling.music-assistant.io/ws",
         local_ws_url: str = "ws://localhost:8095/ws",
-        sendspin_url: str = DEFAULT_SENDSPIN_URL,
+        sendspin_url_callback: Callable[[str], Awaitable[str | None]] | None = None,
         ice_servers: list[dict[str, Any]] | None = None,
         ice_servers_callback: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
-        set_sendspin_player_callback: Callable[[str, str], None] | None = None,
+        sendspin_forwarding_callback: Callable[
+            [str, aiohttp.ClientWebSocketResponse], contextlib.AbstractContextManager[None]
+        ]
+        | None = None,
+        websocket_route_callback: Callable[[str, str], str | None] | None = None,
     ) -> None:
         """
         Initialize the WebRTC Gateway.
@@ -173,34 +197,32 @@ class WebRTCGateway:
         :param key_pem: Private key (PEM) matching the DTLS certificate.
         :param signaling_url: WebSocket URL of the signaling server.
         :param local_ws_url: Same-host WebSocket URL of the Music Assistant API to bridge to.
-        :param sendspin_url: Internal Sendspin WebSocket URL to bridge to.
+        :param sendspin_url_callback: Callback returning, for a session id, the internal Sendspin
+            WebSocket URL to bridge that session to, or None when it is not to be bridged.
+            It may take a while to return, as it waits for the session to sign in.
         :param ice_servers: List of ICE server configurations (used at registration time).
         :param ice_servers_callback: Optional callback to fetch fresh ICE servers for each session.
-        :param set_sendspin_player_callback: Callback to set sendspin player for a session.
+        :param sendspin_forwarding_callback: Callback returning, for a session id and the
+            WebSocket its Sendspin channel is forwarded over, what to hold while it is.
+        :param websocket_route_callback: Callback returning, for a session id and the name in
+            a bare or ``ws:<name>:<unique id>`` label, the registered WebSocket path or None.
         """
         self.http_session = http_session
         self.signaling_url = signaling_url
         self.local_ws_url = local_ws_url
-        self.sendspin_url = sendspin_url
+        self._sendspin_url_callback = sendspin_url_callback
         self._remote_id = remote_id
         self._cert_pem = cert_pem
         self._key_pem = key_pem
         self.logger = LOGGER
         self._ice_servers_callback = ice_servers_callback
-        self._set_sendspin_player_callback = set_sendspin_player_callback
+        self._sendspin_forwarding_callback = sendspin_forwarding_callback
+        self._websocket_route_callback = websocket_route_callback
 
-        # Data channel label -> the handler that serves it. The bridged labels each name a
-        # local WebSocket; the live announcement route sits on the same webserver as the
-        # ma-api WebSocket. The http proxy is served in-process instead of bridged.
+        # Data channel label -> the handler that serves it. The sendspin label is bridged to a
+        # local WebSocket; the http proxy is served in-process instead of bridged.
         self._channel_handlers: dict[str, _ChannelHandler] = {
-            CHANNEL_SENDSPIN: partial(
-                self._bridge_websocket,
-                target=_BridgeTarget(self.sendspin_url, self._try_extract_sendspin_client_id),
-            ),
-            CHANNEL_LIVE_ANNOUNCEMENT: partial(
-                self._bridge_websocket,
-                target=_BridgeTarget(_ws_url_for_path(self.local_ws_url, LIVE_ANNOUNCEMENT_ROUTE)),
-            ),
+            CHANNEL_SENDSPIN: self._bridge_sendspin,
             CHANNEL_HTTP_PROXY: self._serve_http_proxy,
         }
 
@@ -449,15 +471,16 @@ class WebRTCGateway:
         elif msg_type == "client-connected":
             session_id = message.get("sessionId")
             if session_id:
-                await self._create_session(session_id)
-                # Send session-ready with fresh ICE servers for the client
-                fresh_ice_servers = await self._get_fresh_ice_servers()
+                # Each peer needs its own lookup, but neither depends on the other.
+                async with asyncio.TaskGroup() as task_group:
+                    task_group.create_task(self._create_session(session_id))
+                    client_ice_servers = task_group.create_task(self._get_fresh_ice_servers())
                 if self._signaling_ws:
                     await self._signaling_ws.send_json(
                         {
                             "type": "session-ready",
                             "sessionId": session_id,
-                            "iceServers": fresh_ice_servers,
+                            "iceServers": client_ice_servers.result(),
                         }
                     )
         elif msg_type == "client-disconnected":
@@ -808,7 +831,15 @@ class WebRTCGateway:
     async def _accept_channels(self, session: WebRTCSession) -> None:
         """Accept incoming data channels and start their handlers."""
         async for channel in session.pc.incoming_data_channels():
-            if (handler := self._channel_handlers.get(channel.label)) is not None:
+            try:
+                handler = self._channel_handlers.get(
+                    channel.label
+                ) or self._websocket_route_handler(session.session_id, channel.label)
+            except InsufficientPermissions:
+                # A registered label offered before sign-in must not become the API channel.
+                channel.close()
+                continue
+            if handler is not None:
                 if channel.label in session.channels:
                     # replacing the entry would leave the running handler untracked, and
                     # tearing either one down would then orphan the other's resources
@@ -822,8 +853,10 @@ class WebRTCGateway:
                 served = _ServedChannel(label=channel.label, channel=channel)
                 session.channels[channel.label] = served
                 session.pc.spawn_task(handler(session, served, channel))
-            elif session.data_channel is None:
-                # the browser opens its API channel first, whatever label it gives it
+            elif session.data_channel is None and not channel.label.startswith(
+                CHANNEL_WEBSOCKET_PREFIX
+            ):
+                # The first unrecognised bare label is the API channel.
                 session.data_channel = channel
                 session.pc.spawn_task(self._bridge_ma_api(session, channel))
             else:
@@ -835,6 +868,22 @@ class WebRTCGateway:
                     session.session_id,
                 )
                 channel.close()
+
+    def _websocket_route_handler(self, session_id: str, label: str) -> _ChannelHandler | None:
+        """Resolve a bare or per-open label to its registered WebSocket bridge."""
+        if self._websocket_route_callback is None:
+            return None
+        name = label
+        if label.startswith(CHANNEL_WEBSOCKET_PREFIX):
+            name, _, open_id = label.removeprefix(CHANNEL_WEBSOCKET_PREFIX).partition(":")
+            if not open_id:
+                return None
+        path = self._websocket_route_callback(session_id, name)
+        if path is None:
+            return None
+        return partial(
+            self._bridge_websocket, target=_BridgeTarget(_ws_url_for_path(self.local_ws_url, path))
+        )
 
     async def _bridge_ma_api(self, session: WebRTCSession, channel: DataChannel) -> None:
         """Bridge the ma-api data channel to the local WebSocket API."""
@@ -866,11 +915,12 @@ class WebRTCGateway:
     async def _ma_api_to_local(self, session: WebRTCSession, channel: DataChannel) -> None:
         """Forward messages from the ma-api data channel to the local WebSocket."""
         try:
-            async for message in channel:
-                if isinstance(message, str):
+            async for received in channel:
+                message = received
+                if isinstance(received, str):
                     # Check if this is an HTTP proxy request
                     try:
-                        msg_data = json.loads(message)
+                        msg_data = json.loads(received)
                         if (
                             isinstance(msg_data, dict)
                             and msg_data.get("type") == "http-proxy-request"
@@ -883,7 +933,12 @@ class WebRTCGateway:
                             )
                             continue
                     except json.JSONDecodeError, ValueError:
-                        pass
+                        msg_data = None
+                    if isinstance(msg_data, dict) and msg_data.get("type") == "__chunk__":
+                        assembled = self._reassemble_chunk(session, msg_data)
+                        if assembled is None:
+                            continue
+                        message = assembled
 
                 if session.local_ws and not session.local_ws.closed:
                     if isinstance(message, bytes):
@@ -892,10 +947,67 @@ class WebRTCGateway:
                         await session.local_ws.send_str(message)
         except ConnectionClosedError:
             self.logger.debug("ma-api channel closed for session %s", session.session_id)
+        except _ChunkProtocolError as err:
+            self.logger.warning("Closing session %s: %s", session.session_id, err)
         except asyncio.CancelledError:
             raise
         except Exception:
             self.logger.exception("Error forwarding to local WebSocket")
+
+    def _reassemble_chunk(self, session: WebRTCSession, frame: dict[str, Any]) -> str | None:
+        """
+        Collect one client chunk frame and return the full message once its group completes.
+
+        :param session: The session the frame arrived on.
+        :param frame: The decoded `__chunk__` frame.
+        :return: The reassembled text, or None while the message is incomplete.
+        :raises _ChunkProtocolError: If the frame breaks the framing rules.
+        """
+        group = session.chunk_group
+        session.chunk_group = None
+        group_id = frame.get("id")
+        seq = frame.get("seq")
+        count = frame.get("count")
+        b64 = frame.get("b64")
+        if (
+            not isinstance(group_id, int)
+            or not isinstance(seq, int)
+            or not isinstance(count, int)
+            or not isinstance(b64, str)
+        ):
+            raise _ChunkProtocolError("malformed chunk frame")
+        if count < 1:
+            raise _ChunkProtocolError("chunk count below 1")
+        if seq == 0:
+            if group is not None:
+                raise _ChunkProtocolError("chunk group opened while another is open")
+            group = _InboundChunkGroup(group_id, count)
+        elif group is None:
+            raise _ChunkProtocolError("chunk frame without an open group")
+        elif (group_id, count, seq) != (group.group_id, group.count, group.next_seq):
+            raise _ChunkProtocolError("chunk frame out of sequence")
+        try:
+            piece = base64.b64decode(b64, validate=True)
+        except ValueError as err:
+            raise _ChunkProtocolError("chunk payload is not valid base64") from err
+        if len(group.data) + len(piece) >= DATA_CHANNEL_INBOUND_MAX_BYTES:
+            raise _ChunkProtocolError("chunked message exceeds the size limit")
+        group.data += piece
+        group.next_seq += 1
+        if group.next_seq < group.count:
+            session.chunk_group = group
+            return None
+        try:
+            text = group.data.decode()
+        except UnicodeDecodeError as err:
+            raise _ChunkProtocolError("chunked message is not valid UTF-8") from err
+        self.logger.debug(
+            "Reassembled %d byte client message from %d frames on session %s",
+            len(group.data),
+            group.count,
+            session.session_id,
+        )
+        return text
 
     async def _ma_api_from_local(self, session: WebRTCSession, channel: DataChannel) -> None:
         """Forward messages from the local WebSocket to the ma-api data channel."""
@@ -916,6 +1028,28 @@ class WebRTCGateway:
         # leaving the client an open channel that silently drops messages
         self._schedule_close(session.session_id)
 
+    async def _bridge_sendspin(
+        self, session: WebRTCSession, served: _ServedChannel, channel: DataChannel
+    ) -> None:
+        """Bridge a Sendspin data channel to the Sendspin server, once its session is signed in."""
+        sendspin_url = (
+            await self._sendspin_url_callback(session.session_id)
+            if self._sendspin_url_callback
+            else None
+        )
+        if sendspin_url is None:
+            await self._close_channel(session, served)
+            return
+        forwarding = self._sendspin_forwarding_callback
+        await self._bridge_websocket(
+            session,
+            served,
+            channel,
+            target=_BridgeTarget(
+                sendspin_url, partial(forwarding, session.session_id) if forwarding else None
+            ),
+        )
+
     async def _bridge_websocket(
         self,
         session: WebRTCSession,
@@ -932,7 +1066,8 @@ class WebRTCGateway:
         try:
             # TLS verification would fail on the bind address and adds nothing to a dial
             # that never leaves this host (a no-op for the plain ws:// targets)
-            served.local_ws = await self.http_session.ws_connect(target.url, ssl=False)
+            local_ws = await self.http_session.ws_connect(target.url, ssl=False)
+            served.local_ws = local_ws
             self.logger.debug(
                 "%s channel connected for session %s", served.label, session.session_id
             )
@@ -948,26 +1083,19 @@ class WebRTCGateway:
 
         # from_local runs as its own PC-owned pump; this task drives channel -> local
         session.pc.spawn_task(self._ws_bridge_from_local(session, served, channel))
-        await self._ws_bridge_to_local(session, served, channel, target)
+        with (
+            target.while_connected(local_ws) if target.while_connected else contextlib.nullcontext()
+        ):
+            await self._ws_bridge_to_local(session, served, channel)
         # channel -> local loop ended (remote channel closed): tear down only this bridge
         await self._close_channel(session, served)
 
     async def _ws_bridge_to_local(
-        self,
-        session: WebRTCSession,
-        served: _ServedChannel,
-        channel: DataChannel,
-        target: _BridgeTarget,
+        self, session: WebRTCSession, served: _ServedChannel, channel: DataChannel
     ) -> None:
         """Forward messages from a bridged data channel to its local WebSocket."""
-        first_message = True
         try:
             async for message in channel:
-                if first_message:
-                    first_message = False
-                    if target.on_first_message and isinstance(message, str):
-                        target.on_first_message(session, message)
-
                 local_ws = served.local_ws
                 if local_ws and not local_ws.closed:
                     if isinstance(message, bytes):
@@ -1098,27 +1226,6 @@ class WebRTCGateway:
             # a single failed send (e.g. an over-limit message) must not tear down the pump
             size = len(data.encode()) if isinstance(data, str) else len(data)
             self.logger.warning("Dropping %d-byte data channel message: %s", size, err)
-
-    def _try_extract_sendspin_client_id(self, session: WebRTCSession, message: str) -> None:
-        """Try to extract client_id from sendspin auth message and set on websocket client."""
-        try:
-            data = json.loads(message)
-            if data.get("type") != "auth":
-                return  # Not an auth message
-
-            # This is an auth message - extract client_id if present
-            if client_id := data.get("client_id"):
-                session.sendspin_player_id = client_id
-                self.logger.debug(
-                    "Extracted sendspin player %s for session %s",
-                    client_id,
-                    session.session_id,
-                )
-                # Use callback to set sendspin player on the websocket client
-                if self._set_sendspin_player_callback:
-                    self._set_sendspin_player_callback(session.session_id, client_id)
-        except json.JSONDecodeError, TypeError:
-            pass  # Not valid JSON, ignore
 
 
 class _BenignNativeNoiseFilter(logging.Filter):

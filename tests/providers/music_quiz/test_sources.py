@@ -154,6 +154,7 @@ def _mass(source_items: Mapping[str, object]) -> MagicMock:
     mass.music.playlists.iter_tracks = MagicMock(return_value=_yield_tracks([]))
     mass.music.albums.tracks = AsyncMock(return_value=[])
     mass.music.artists.tracks = AsyncMock(return_value=[])
+    mass.music.artists.top_tracks = AsyncMock(return_value=[])
     mass.music.genres.tracks = AsyncMock(return_value=[])
     mass.music.search = AsyncMock(return_value=SimpleNamespace(tracks=[]))
     mass.music.tracks.get = AsyncMock()
@@ -252,6 +253,25 @@ async def test_artist_source_uses_all_artist_tracks() -> None:
 
     assert list(pool.values()) == tracks
     mass.music.artists.tracks.assert_awaited_once_with(
+        item_id=source.item_id,
+        provider_instance_id_or_domain=source.provider,
+        limit=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_artist_source_without_a_tracks_listing_uses_the_top_tracks() -> None:
+    """Resolve an artist whose provider has no artist tracks listing through its top tracks."""
+    source = _artist()
+    tracks = [_track("one"), _track("two")]
+    source_uri = _uri(source)
+    mass = _mass({source_uri: source})
+    mass.music.artists.top_tracks.return_value = tracks
+
+    pool = await _guess_quiz(mass, [source_uri])._get_source_track_pool()
+
+    assert list(pool.values()) == tracks
+    mass.music.artists.top_tracks.assert_awaited_once_with(
         item_id=source.item_id,
         provider_instance_id_or_domain=source.provider,
         limit=None,
@@ -410,12 +430,16 @@ async def test_similar_music_preserves_exact_tracks_and_filters_expansion() -> N
     expanded = _track("expanded")
     unavailable = _track("unavailable", available=False)
     unplayable = _track("unplayable", is_playable=False)
+    unshared = _track("unshared")
     source_uri = _uri(source)
     mass = _mass({source_uri: source})
     mass.music.playlists.iter_tracks = MagicMock(return_value=_yield_tracks([exact]))
+    mass.music.is_item_playable_for_user = MagicMock(
+        side_effect=lambda track, _user: track is not unshared
+    )
     radio_provider = MagicMock()
     radio_provider.get_dynamic_tracks = AsyncMock(
-        return_value=[duplicate, expanded, unavailable, unplayable]
+        return_value=[duplicate, expanded, unavailable, unplayable, unshared]
     )
     mass.get_provider.return_value = radio_provider
 
@@ -466,6 +490,61 @@ async def test_similar_music_failure_falls_back_to_exact_pool(
 
 
 @pytest.mark.asyncio
+async def test_audio_quiz_only_uses_tracks_shared_with_guests() -> None:
+    """Keep only the source tracks the quiz may play as anonymous playback."""
+    source = _album()
+    unshared = _track("unshared")
+    shared = _track("shared")
+    source_uri = _uri(source)
+    mass = _mass({source_uri: source})
+    mass.music.albums.tracks.return_value = [unshared, shared]
+    mass.music.is_item_playable_for_user = MagicMock(
+        side_effect=lambda track, _user: track is shared
+    )
+
+    pool = await _guess_quiz(mass, [source_uri])._get_source_track_pool()
+
+    assert pool == {_uri(shared): shared}
+    assert mass.music.is_item_playable_for_user.call_args_list == [
+        call(unshared, None),
+        call(shared, None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_audio_quiz_without_shared_tracks_raises_localized_error() -> None:
+    """Reject sources whose tracks are all on music sources not shared with guests."""
+    source = _album()
+    source_uri = _uri(source)
+    mass = _mass({source_uri: source})
+    mass.music.albums.tracks.return_value = [_track("one"), _track("two")]
+    mass.music.is_item_playable_for_user = MagicMock(return_value=False)
+
+    with pytest.raises(InvalidDataError) as err:
+        await _guess_quiz(mass, [source_uri])._get_source_track_pool()
+
+    assert err.value.translation_key == "music_quiz_sources_not_shared"
+
+
+@pytest.mark.asyncio
+async def test_trivia_without_reveal_audio_uses_unshared_tracks() -> None:
+    """Keep every source track for a Trivia game that plays no audio."""
+    track = _track("unshared")
+    track_uri = _uri(track)
+    mass = _mass({track_uri: track})
+    mass.music.is_item_playable_for_user = MagicMock(return_value=False)
+    quiz = TriviaQuizType(
+        mass,
+        MusicQuizConfig(round_count=1, source_uris=[track_uri], play_reveal_audio=False),
+    )
+
+    pool = await quiz._get_source_track_pool()
+
+    assert pool == {track_uri: track}
+    mass.music.is_item_playable_for_user.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_guess_the_song_can_select_an_expanded_track() -> None:
     """Apply normal distractor validation when an expanded track is selected."""
     source = _playlist()
@@ -496,7 +575,7 @@ async def test_guess_the_song_can_select_an_expanded_track() -> None:
     assert len(game_round.answer_state.suggestions) == 2
     assert {suggestion.uri for suggestion in game_round.answer_state.suggestions} == {
         expanded.uri,
-        distractor.uri,
+        exact.uri,
     }
 
 

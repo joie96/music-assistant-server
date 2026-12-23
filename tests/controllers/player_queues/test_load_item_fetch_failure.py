@@ -17,6 +17,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue-1"
 
@@ -51,7 +52,7 @@ def _controller(item: QueueItem, fetch_error: Exception) -> PlayerQueuesControll
     :param item: The item the queue holds, not in the library.
     :param fetch_error: The error fetching the full item raises.
     """
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     controller._queue_data = {
         QUEUE_ID: PlayerQueueData(
@@ -70,6 +71,7 @@ def _controller(item: QueueItem, fetch_error: Exception) -> PlayerQueuesControll
     mass.music.get_item_by_uri = AsyncMock(side_effect=fetch_error)
     mass.streams.audio.get_stream_details = AsyncMock(return_value=MagicMock(duration=None))
     controller.mass = mass
+    mass.player_queues = controller
     return controller
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 from urllib.parse import urlparse
 
 from music_assistant_models.errors import PlayerCommandFailed, SetupFailedError
@@ -21,9 +21,10 @@ from .constants import (
     MA_STREAM_NAME,
     MA_STREAM_TYPE,
     POLL_INTERVAL,
+    SOURCE_ID_STREAM_PREFIX,
 )
 from .mdns import controller_id, controller_matches_host
-from .player import AmpliPiZonePlayer
+from .player import AmpliPiZonePlayer, zone_protocol_id
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry
@@ -59,6 +60,10 @@ class AmpliPiPlayerProvider(PlayerProvider):
     """Player provider for AmpliPi multi-zone audio controllers."""
 
     api: AmpliPi
+    source_lock: asyncio.Lock
+    busy_before_reload: set[int]
+    # kept on the class, by instance id, as a reload creates a new provider object
+    _busy_zones: ClassVar[dict[str, set[int]]] = {}
     _poll_task: asyncio.Task[None] | None = None
     _status: Status
     _players: dict[int, AmpliPiZonePlayer]
@@ -80,6 +85,8 @@ class AmpliPiPlayerProvider(PlayerProvider):
         self._ma_streams = {}
         self._streams = []
         self._stream_locks = {}
+        self.source_lock = asyncio.Lock()
+        self.busy_before_reload = self._busy_zones.setdefault(self.instance_id, set())
         host = cast("str", self.get_setup_value(CONF_HOST))
         if host.startswith(("http://", "https://")):
             # a full URL is used as-is, but a schemed host with no path (e.g.
@@ -117,12 +124,14 @@ class AmpliPiPlayerProvider(PlayerProvider):
             # but it is pending" warnings and surfaces any cleanup errors)
             with suppress(asyncio.CancelledError):
                 await self._poll_task
-        for player in list(self._players.values()):
-            await self.mass.players.unregister(player.player_id)
+        self.busy_before_reload.update(
+            zone_id for zone_id, player in self._players.items() if not player.is_idle
+        )
         self._players.clear()
         # only delete our streams when the provider is being removed; on a plain reload
         # they are kept (and re-adopted) so playback survives and they can be reused
         if is_removed:
+            self._busy_zones.pop(self.instance_id, None)
             await self._remove_ma_streams()
         # NOTE: we deliberately do not call api.close(): the AmpliPi client was created with
         # Music Assistant's shared http_session, and pyamplipi's close() would close that
@@ -180,19 +189,36 @@ class AmpliPiPlayerProvider(PlayerProvider):
             return new_stream_id
 
     async def discover_players(self) -> None:
-        """Discover (register) the zones of the AmpliPi controller as players."""
+        """Register the zones of the AmpliPi controller that have no attached protocol."""
         for zone in self._status.zones:
-            if zone.disabled or zone.id is None or zone.id in self._players:
+            if zone.disabled or zone.id is None:
                 continue
-            player = AmpliPiZonePlayer(self, zone.id)
+            player = self._players.get(zone.id)
+            protocol_id = zone_protocol_id(self.instance_id, zone.id)
+            if (player and self.get_protocol(protocol_id) is player) or (
+                not self.mass.players.wants_protocol(protocol_id)
+            ):
+                continue
+            player = player or AmpliPiZonePlayer(self, zone.id)
             self._players[zone.id] = player
-            await self.mass.players.register_or_update(player)
-            player.update_from_status(self._status)
+            await self.mass.players.register(player)
+            if self.get_protocol(protocol_id) is player:
+                player.update_from_status(self._status)
 
     @property
     def status(self) -> Status:
         """Return the last polled AmpliPi status."""
         return self._status
+
+    async def refresh_status(self) -> Status:
+        """Fetch and return the current AmpliPi status."""
+        self._status = await self.api.get_status()
+        return self._status
+
+    @property
+    def ma_stream_inputs(self) -> set[str]:
+        """Return the source input values of the Music Assistant streams."""
+        return {f"{SOURCE_ID_STREAM_PREFIX}{stream_id}" for stream_id in self._ma_streams.values()}
 
     def selectable_streams(self) -> list[AmpliPiStream]:
         """
@@ -209,10 +235,23 @@ class AmpliPiPlayerProvider(PlayerProvider):
             and stream.type not in EXCLUDED_SELECTABLE_STREAM_TYPES
         ]
 
-    def zone_id_for(self, player_id: str) -> int | None:
-        """Return the AmpliPi zone id for the given Music Assistant player_id."""
+    def forget_zone(self, zone_id: int) -> None:
+        """
+        Let go of the player of a zone, so that the zone is registered as a new player.
+
+        :param zone_id: ID of the AmpliPi zone.
+        """
+        self._players.pop(zone_id, None)
+        self.busy_before_reload.discard(zone_id)
+
+    def zone_player(self, zone_id: int) -> AmpliPiZonePlayer | None:
+        """Return the player of the given AmpliPi zone, if it has one."""
+        return self._players.get(zone_id)
+
+    def zone_id_for(self, protocol_id: str) -> int | None:
+        """Return the AmpliPi zone id of the given zone protocol."""
         for zone_id, player in self._players.items():
-            if player.player_id == player_id:
+            if player.protocol_id == protocol_id:
                 return zone_id
         return None
 
@@ -220,22 +259,23 @@ class AmpliPiPlayerProvider(PlayerProvider):
         """Poll the AmpliPi controller for state updates and propagate them to the players."""
         while True:
             await asyncio.sleep(POLL_INTERVAL)
-            try:
-                self._status = await self.api.get_status()
-            except asyncio.CancelledError:
-                raise
-            except AMPLIPI_API_ERRORS as err:
-                self.logger.warning("Failed to poll AmpliPi controller: %s", err)
+            async with self.source_lock:
+                try:
+                    await self.refresh_status()
+                except asyncio.CancelledError:
+                    raise
+                except AMPLIPI_API_ERRORS as err:
+                    self.logger.warning("Failed to poll AmpliPi controller: %s", err)
+                    for player in self._players.values():
+                        player.set_unavailable()
+                    continue
+                # refresh the selectable stream list (native streams + RCA inputs); best-effort
+                with suppress(*AMPLIPI_API_ERRORS):
+                    self._streams = await self.api.get_streams()
                 for player in self._players.values():
-                    player.set_unavailable()
-                continue
-            # refresh the selectable stream list (native streams + RCA inputs); best-effort
-            with suppress(*AMPLIPI_API_ERRORS):
-                self._streams = await self.api.get_streams()
+                    player.update_from_status(self._status)
             # register any newly enabled zones that appeared
             await self.discover_players()
-            for player in self._players.values():
-                player.update_from_status(self._status)
 
     def _adopt_ma_streams(self, streams: list[AmpliPiStream]) -> None:
         """

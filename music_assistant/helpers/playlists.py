@@ -7,11 +7,17 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
 
 from aiohttp import ClientTimeout, client_exceptions
-from music_assistant_models.enums import ContentType, ExternalID, ImageType, MediaType
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderType,
+)
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.helpers import create_uri
 from music_assistant_models.media_items import (
@@ -30,6 +36,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.external_ids import normalize_external_id
 from music_assistant.helpers.uri import BUILTIN_URL_SCHEMES
@@ -39,11 +46,18 @@ if TYPE_CHECKING:
     from aiohttp import StreamReader
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.music_provider import MusicProvider
 
 
 LOGGER = logging.getLogger(__name__)
 HLS_CONTENT_TYPES = ("application/vnd.apple.mpegurl",)
-PLAYLIST_CONTENT_TYPES = ("audio/x-mpegurl", "audio/x-scpls")
+# an m3u type carries a plain playlist or HLS: the playlist body tells them apart
+PLAYLIST_CONTENT_TYPES = (
+    "audio/x-mpegurl",
+    "audio/mpegurl",
+    "application/x-mpegurl",
+    "audio/x-scpls",
+)
 FIELD_SEPARATOR = "||"
 # every character str.splitlines() treats as a line boundary: one of these inside a
 # title, name or path splits the entry over two lines, and the tail is read back as a
@@ -616,10 +630,14 @@ def construct_media_item_from_playlist_item(
             image_type = ImageType(img.type)
         except ValueError:
             continue
-        # nothing in the file proves who owns a local path, so only remote references are
-        # imported, and only from builtin or a provider that is loaded
-        if not img.path.startswith(_REMOTE_IMAGE_PREFIXES) or not (
-            img.provider == "builtin" or mass.get_provider(img.provider) is not None
+        # nothing in the file proves who owns a path, so only remote references from builtin
+        # or a loaded provider are imported, plus paths a loaded provider explicitly accepts
+        prov = mass.get_provider(img.provider)
+        is_remote = img.path.startswith(_REMOTE_IMAGE_PREFIXES)
+        if not (
+            (img.provider == "builtin" or prov is not None)
+            if is_remote
+            else (prov is not None and prov.accepts_stored_image_path(img.path))
         ):
             LOGGER.debug("Skipping playlist image %s of provider %s", img.path, img.provider)
             continue
@@ -628,21 +646,115 @@ def construct_media_item_from_playlist_item(
                 type=image_type,
                 path=img.path,
                 provider=img.provider,
-                remotely_accessible=img.remotely_accessible,
+                # a path only its provider can resolve is never reachable by a client itself
+                remotely_accessible=is_remote and img.remotely_accessible,
             )
         )
     return media_item
 
 
+def validate_playlist_block_move(
+    length: int, positions: Sequence[int], to_position: int
+) -> list[int]:
+    """
+    Return the positions of a block move in playlist order, after checking they fit.
+
+    :param length: The number of items in the playlist.
+    :param positions: The current positions of the items to move, 1-based.
+    :param to_position: The position of the block's first item after the move, 1-based.
+    :raises InvalidDataError: A position is outside the playlist, or the block does not fit.
+    """
+    selected = sorted(set(positions))
+    if not selected:
+        raise InvalidDataError("No playlist positions to move")
+    if len(selected) != len(positions):
+        raise InvalidDataError("Each playlist position can only be moved once")
+    if selected[0] < 1 or selected[-1] > length:
+        msg = f"Position out of range for a playlist of {length} item(s)"
+        raise InvalidDataError(msg)
+    if not 1 <= to_position <= length - len(selected) + 1:
+        msg = f"{len(selected)} item(s) do not fit at position {to_position} of {length}"
+        raise InvalidDataError(msg)
+    return selected
+
+
+def move_playlist_block[ItemT](
+    items: Sequence[ItemT], positions: Sequence[int], to_position: int
+) -> list[ItemT]:
+    """
+    Return the items of a playlist after moving some of them as one block.
+
+    The moved items keep their order and the block starts at to_position.
+
+    :param items: The playlist items, in order.
+    :param positions: The current positions of the items to move, 1-based.
+    :param to_position: The position of the block's first item after the move, 1-based.
+    :raises InvalidDataError: A position is outside the playlist, or the block does not fit.
+    """
+    selected = validate_playlist_block_move(len(items), positions, to_position)
+    chosen = set(selected)
+    moved = [items[position - 1] for position in selected]
+    rest = [item for position, item in enumerate(items, start=1) if position not in chosen]
+    return rest[: to_position - 1] + moved + rest[to_position - 1 :]
+
+
+def playlist_block_move_steps(
+    length: int, positions: Sequence[int], to_position: int
+) -> list[tuple[int, int]]:
+    """
+    Return the single-track moves that together move some tracks as one block.
+
+    Each step is a (from_position, to_position) pair, both 1-based, where to_position is
+    the track's final position; the steps apply in order.
+
+    :param length: The number of tracks in the playlist.
+    :param positions: The current positions of the tracks to move, 1-based.
+    :param to_position: The position of the block's first track after the move, 1-based.
+    :raises InvalidDataError: A position is outside the playlist, or the block does not fit.
+    """
+    selected = validate_playlist_block_move(length, positions, to_position)
+    chosen = set(selected)
+    # Track every item by its original position. Each selected item is placed right after
+    # the item that precedes it in the result (the item before the block, then the item
+    # moved before it), which only ever moves selected items and keeps the others in order.
+    current = list(range(1, length + 1))
+    rest = [position for position in current if position not in chosen]
+    previous = rest[to_position - 2] if to_position > 1 else None
+    steps: list[tuple[int, int]] = []
+    for original in selected:
+        source = current.index(original)
+        current.pop(source)
+        target = 0 if previous is None else current.index(previous) + 1
+        current.insert(target, original)
+        if target != source:
+            steps.append((source + 1, target + 1))
+        previous = original
+    return steps
+
+
 def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[ProviderMapping]:
     """Resolve provider mappings from playlist item, checking loaded providers."""
     provider_mappings: set[ProviderMapping] = set()
+    loaded_instances = {
+        p.instance_id for p in item.providers if p.instance_id and mass.get_provider(p.instance_id)
+    }
     for prov_info in item.providers:
         prov = None
         if prov_info.instance_id:
             prov = mass.get_provider(prov_info.instance_id)
         if not prov:
             prov = mass.get_provider(prov_info.domain)
+            # item ids can differ per instance, so don't move this one onto an instance that
+            # has its own line in this entry, nor onto another file source unless it is the only one
+            if prov and (
+                prov.instance_id in loaded_instances
+                or (
+                    prov.type == ProviderType.MUSIC
+                    and not cast("MusicProvider", prov).is_streaming_provider
+                    and _count_configured_sources(mass, prov.domain) > 1
+                )
+            ):
+                prov = None
         audio_format = AudioFormat(
             content_type=ContentType.try_parse(prov_info.content_type),
             sample_rate=prov_info.sample_rate,
@@ -659,6 +771,13 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
             )
         )
     return provider_mappings
+
+
+def _count_configured_sources(mass: MusicAssistant, domain: str) -> int:
+    """Return how many provider instances of the domain are configured, loaded or not."""
+    return sum(
+        conf.get("domain") == domain for conf in mass.config.get(CONF_PROVIDERS, {}).values()
+    )
 
 
 def _builtin_fallback_mappings(path: str, mass: MusicAssistant) -> set[ProviderMapping]:
@@ -723,11 +842,13 @@ def _construct_track(
         ):
             album_provider = item.album.provider_domain
         album_item_id = item.album.item_id or item.album.name
+        album_year = metadata.get("album_year", "")
         album_mapping = ItemMapping(
             item_id=album_item_id,
             provider=album_provider,
             name=item.album.name,
             version=item.album.version,
+            year=int(album_year) if album_year.isdecimal() else None,
             media_type=MediaType.ALBUM,
         )
     track = Track(
@@ -916,6 +1037,8 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
         )
     if full_item.version:
         metadata["version"] = full_item.version
+    if isinstance(full_item, Track) and full_item.album and full_item.album.year:
+        metadata["album_year"] = str(full_item.album.year)
     if isrc := _unambiguous_external_id(full_item, ExternalID.ISRC):
         metadata["isrc"] = isrc
     if mbid := _unambiguous_external_id(full_item, ExternalID.MB_RECORDING):
@@ -927,17 +1050,17 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
     ):
         metadata["mb_track"] = mb_track
 
-    # collect one provider mapping per domain (highest quality)
+    # collect one provider mapping per instance (highest quality): instances of one
+    # domain can belong to different users, who each need their own mapping to play it
     prov_infos: list[ProviderMappingInfo] = []
-    seen_domains: set[str] = set()
+    seen_instances: set[str] = set()
     for prov_mapping in sorted_mappings:
-        domain = prov_mapping.provider_domain
-        if domain in seen_domains:
+        if prov_mapping.provider_instance in seen_instances:
             continue
-        seen_domains.add(domain)
+        seen_instances.add(prov_mapping.provider_instance)
         prov_infos.append(
             ProviderMappingInfo(
-                domain=domain,
+                domain=prov_mapping.provider_domain,
                 item_id=prov_mapping.item_id,
                 instance_id=prov_mapping.provider_instance,
                 content_type=prov_mapping.audio_format.content_type.value,
@@ -977,7 +1100,7 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
     return PlaylistItem(
         path=primary_uri,
         title=title,
-        length=str(duration) if duration else None,
+        length=str(round(duration)) if duration else None,
         metadata=metadata,
         providers=prov_infos,
         images=images,
@@ -1051,7 +1174,8 @@ def _parse_extprov_line(line: str) -> ProviderMappingInfo | None:
             item_id=parts[1],
             instance_id=parts[2] if len(parts) > 2 else "",
             content_type=parts[3] if len(parts) > 3 else "",
-            sample_rate=int(parts[4]) if len(parts) > 4 and parts[4] else 0,
+            # older versions wrote a 44.1 kHz Qobuz rate as 44100.0
+            sample_rate=int(float(parts[4])) if len(parts) > 4 and parts[4] else 0,
             bit_depth=int(parts[5]) if len(parts) > 5 and parts[5] else 0,
             bit_rate=int(parts[6]) if len(parts) > 6 and parts[6] else 0,
         )

@@ -6,7 +6,7 @@ import asyncio
 import datetime
 import hashlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from datetime import UTC
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
@@ -65,6 +65,7 @@ from music_assistant.helpers.external_ids import (
     normalize_external_id,
 )
 from music_assistant.helpers.json import json_loads
+from music_assistant.helpers.playlists import validate_playlist_block_move
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     ThrottlerManager,
@@ -100,6 +101,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_PLAYLISTS_EDIT,
     ProviderFeature.LIBRARY_TRACKS_EDIT,
     ProviderFeature.PLAYLIST_TRACKS_EDIT,
+    ProviderFeature.PLAYLIST_TRACKS_MOVE,
     ProviderFeature.PLAYLIST_CREATE,
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
@@ -152,7 +154,7 @@ RECOMMENDATION_ROWS = {
         "press-awards", "Press Awards", "mdi-trophy", "press_awards"
     ),
     "editor_picks": QobuzRecommendationRow(
-        "editor-picks", "Editor's Picks", "mdi-star", "editor_picks", enabled_by_default=True
+        "editor-picks", "Editor's Picks", "mdi-star", "editor_picks"
     ),
     # "qobuzissims" is the actual API type value; Qobuzissime is a brand name, so not translated
     "qobuzissime": QobuzRecommendationRow(
@@ -343,7 +345,7 @@ class QobuzProvider(MusicProvider):
             fetch_item=self.get_track,
         )
 
-    @use_cache(3600 * 24 * 7, allow_expired_cache=True)  # Cache for 7 days
+    @use_cache(3600 * 24 * 7, cache_checksum="ean13", allow_expired_cache=True)  # Cache for 7 days
     async def get_album_by_external_id(
         self, external_id: str, external_id_type: ExternalID
     ) -> Album | None:
@@ -352,7 +354,8 @@ class QobuzProvider(MusicProvider):
             return None
         barcode = normalize_external_id(ExternalID.BARCODE, external_id)
         return await self._get_item_by_external_id(
-            query=barcode_to_upc(barcode),
+            # Qobuz search only finds an album by the 13-digit EAN form of its barcode
+            query=barcode_to_upc(barcode).zfill(13),
             canonical=barcode,
             external_id_type=ExternalID.BARCODE,
             search_type="albums",
@@ -600,6 +603,57 @@ class QobuzProvider(MusicProvider):
             playlist_track_ids=",".join(playlist_track_ids),
         )
 
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """
+        Move one track of a playlist to another position.
+
+        :param prov_playlist_id: The playlist id on the provider.
+        :param from_position: The current position of the track, 1-based.
+        :param to_position: The position the track ends up at after the move, 1-based.
+        :raises InvalidDataError: A position is outside the playlist.
+        """
+        await self.move_playlist_tracks(prov_playlist_id, [from_position], to_position)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """
+        Move tracks of a playlist as one block to another position.
+
+        :param prov_playlist_id: The playlist id on the provider.
+        :param positions: The current positions of the tracks, 1-based.
+        :param to_position: The position the block's first track ends up at, 1-based. None
+            moves the tracks to the end of the playlist.
+        :raises InvalidDataError: A position is outside the playlist, or the block does not fit.
+        """
+        items = await self._get_all_items(
+            "playlist/get", key="tracks", playlist_id=prov_playlist_id, extra="tracks"
+        )
+        if to_position is None:
+            to_position = len(items) - len(positions) + 1
+        selected = validate_playlist_block_move(len(items), positions, to_position)
+        if selected == list(range(to_position, to_position + len(selected))):
+            return
+        insert_before = _insert_before(len(items), selected, to_position)
+        self.logger.debug(
+            "Moving positions %s of playlist %s to position %s (insert_before=%s)",
+            selected,
+            prov_playlist_id,
+            to_position,
+            insert_before,
+        )
+        # one request moves the whole block, however many tracks it holds
+        await self._get_data(
+            "playlist/updateTracksPosition",
+            playlist_id=prov_playlist_id,
+            playlist_track_ids=",".join(
+                str(items[pos - 1]["playlist_track_id"]) for pos in selected
+            ),
+            insert_before=insert_before,
+        )
+
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return the content details for the given track when it will be streamed."""
         max_quality = int(cast("str", self.config.get_value(CONF_QUALITY)) or "27")
@@ -756,7 +810,7 @@ class QobuzProvider(MusicProvider):
                     available=album_obj["streamable"] and album_obj["displayable"],
                     audio_format=AudioFormat(
                         content_type=ContentType.FLAC,
-                        sample_rate=album_obj["maximum_sampling_rate"] * 1000,
+                        sample_rate=int(album_obj["maximum_sampling_rate"] * 1000),
                         bit_depth=album_obj["maximum_bit_depth"],
                     ),
                     url=f"https://open.qobuz.com/album/{album_obj['id']}",
@@ -830,7 +884,7 @@ class QobuzProvider(MusicProvider):
                     available=track_obj["streamable"] and track_obj["displayable"],
                     audio_format=AudioFormat(
                         content_type=ContentType.FLAC,
-                        sample_rate=track_obj["maximum_sampling_rate"] * 1000,
+                        sample_rate=int(track_obj["maximum_sampling_rate"] * 1000),
                         bit_depth=track_obj["maximum_bit_depth"],
                     ),
                     url=f"https://open.qobuz.com/track/{track_obj['id']}",
@@ -1269,3 +1323,14 @@ def _flatten_album_obj(album_obj: dict[str, Any]) -> dict[str, Any]:
                 datetime.datetime.fromisoformat(release_date).replace(tzinfo=UTC).timestamp()
             )
     return flat_obj
+
+
+def _insert_before(length: int, selected: list[int], to_position: int) -> int:
+    """Return the Qobuz insert_before value that puts the selected positions at to_position."""
+    # The Qobuz API is unofficial: insert_before follows the web player, a 1-based position
+    # in the playlist as it is before the move. The counting lives in this function only.
+    chosen = set(selected)
+    rest = [pos for pos in range(1, length + 1) if pos not in chosen]
+    if to_position - 1 < len(rest):
+        return rest[to_position - 1]
+    return length + 1

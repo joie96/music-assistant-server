@@ -1,10 +1,9 @@
 """
 Tests that replacing a queue's contents swaps them in one step.
 
-A replace used to empty the queue up front and tear its audio down, then resolve the new media
-over the network before loading it - so clients saw an empty queue with nothing playing for as
-long as the providers took to answer. The queue now keeps playing its current content until the
-new items are ready, and hands the audio over in a single swap.
+The queue keeps playing its current content while the new media resolves over the network, and
+hands the items and the audio over in a single swap, so clients never see an empty queue with
+nothing playing for as long as the providers take to answer.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState, QueueOption
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerType, QueueOption
 from music_assistant_models.media_items import (
     ItemMapping,
     Playlist,
@@ -29,6 +28,7 @@ from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.player import Player
+from tests.common import bare_queue_controller
 
 NEW_TRACKS = ["n1", "n2", "n3"]
 PLAYING_TRACKS = ["p1", "p2", "p3"]
@@ -66,10 +66,12 @@ def _playlist(item_id: str = "pl1", *, dynamic: bool = False) -> Playlist:
 
 def _controller(**queue_kwargs: Any) -> Any:
     """Build a bare controller whose queue "q1" is playing, with the resolver stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
-    ctrl.mass.players.get_player = Mock(return_value=Mock(extra_data={}))
+    ctrl.mass.players.get_player = Mock(
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
+    )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)
     lock_cm.__aexit__ = AsyncMock(return_value=None)
@@ -81,7 +83,7 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.get_config_value = Mock(return_value=QueueOption.REPLACE.value)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
     ctrl._managed_pool.fill = AsyncMock(
-        side_effect=lambda *_a, **_kw: [_track(item_id) for item_id in NEW_TRACKS]
+        side_effect=lambda *_a, **_kw: [ResolvedItem(_track(item_id)) for item_id in NEW_TRACKS]
     )
     ctrl._smart_shuffle = Mock()
     ctrl._smart_shuffle.is_enabled = Mock(return_value=False)
@@ -145,8 +147,8 @@ async def test_replace_never_advertises_an_empty_queue() -> None:
     """
     The swap goes out as a single update, so clients never see the queue empty in between.
 
-    The empty state used to be published before the new media was resolved, which meant it stayed
-    on screen for as long as the providers took to answer.
+    An empty state published before the new media resolved would stay on screen for as long as
+    the providers take to answer.
     """
     ctrl = _controller()
     _load_playing_queue(ctrl)
@@ -204,7 +206,7 @@ async def test_replace_cancels_the_prewarm_of_the_track_it_swaps_out(dynamic: bo
 
     await ctrl.play_media("q1", _playlist("pl1", dynamic=dynamic), QueueOption.REPLACE)
 
-    assert order[0] == "prepare_next_audio_buffer_q1"
+    assert order.index("prepare_next_audio_buffer_q1") < order.index("release")
     assert order.count("release") == len(replaced)
 
 
@@ -234,9 +236,9 @@ async def test_replace_starting_at_a_chosen_track_never_advertises_a_partial_que
     """
     Pinning the track the user picked still publishes the queue exactly once.
 
-    The pinned item used to be loaded on its own before the rest of the batch was shuffled in
-    behind it, which put a one-item queue on screen in between - and the shuffle in between can
-    hit the database, so it is a real window rather than a theoretical one.
+    Loading the pinned item on its own before the rest of the batch is shuffled in behind it
+    would put a one-item queue on screen in between - and the shuffle in between can hit the
+    database, so it is a real window rather than a theoretical one.
     """
     ctrl = _controller(shuffle_enabled=True)
     ctrl._smart_shuffle.is_enabled = Mock(return_value=False)
@@ -255,19 +257,18 @@ async def test_replace_starting_at_a_chosen_track_never_advertises_a_partial_que
 
 async def test_replacing_a_dynamic_queue_hides_the_rebuild_from_clients() -> None:
     """
-    The pool is fetched over the network with the queue already emptied, so updates are held off.
+    Player updates are held off while the pool is fetched over the network.
 
-    Player updates would otherwise reconcile against the half-built queue and publish it as empty
-    with nothing playing - the very state this is meant to remove, and on the dynamic path the
-    fetch is the slowest part of the whole operation.
+    A track change picked up during the fetch, the slowest part of the whole operation, would
+    otherwise start a refill of the tail the rebuild is about to replace.
     """
     ctrl = _controller(is_dynamic=True, shuffle_enabled=True)
     _load_playing_queue(ctrl)
     observed: list[bool] = []
 
-    def _record_fill(*_args: Any, **_kwargs: Any) -> list[Track]:
+    def _record_fill(*_args: Any, **_kwargs: Any) -> list[ResolvedItem]:
         observed.append(ctrl._queue_data["q1"].transitioning)
-        return [_track(item_id) for item_id in NEW_TRACKS]
+        return [ResolvedItem(_track(item_id)) for item_id in NEW_TRACKS]
 
     ctrl._managed_pool.fill = AsyncMock(side_effect=_record_fill)
 
@@ -300,8 +301,8 @@ async def test_replacing_an_ended_queue_keeps_the_sources_it_just_stored() -> No
     """
     A queue picked up from its end is replaced like any other, sources included.
 
-    The finished queue used to be emptied on its way through, which also dropped the sources
-    recorded for the media being started - taking autoplay's seed with them.
+    Emptying the finished queue on its way through would also drop the sources recorded for the
+    media being started - taking autoplay's seed with them.
     """
     ctrl = _controller(ended=True)
     _load_playing_queue(ctrl)
@@ -328,11 +329,14 @@ async def test_a_player_still_reporting_the_replaced_item_keeps_the_new_queue_po
     queue.next_item = new_items[1]
     player = SimpleNamespace(
         player_id="q1",
-        active_output_protocol="native",
-        current_media=SimpleNamespace(
-            source_id="q1", queue_item_id=replaced[0].queue_item_id, uri=None
+        resolve_output_protocol=lambda: SimpleNamespace(
+            current_media=SimpleNamespace(
+                source_id="q1", queue_item_id=replaced[0].queue_item_id, uri=None
+            )
         ),
-        state=SimpleNamespace(playback_state=PlaybackState.PLAYING, corrected_elapsed_time=12.0),
+        playback_state=PlaybackState.PLAYING,
+        fake_paused=False,
+        corrected_elapsed_time=12.0,
     )
 
     updated = ctrl._update_current_index_from_player(queue, cast("Player", player))

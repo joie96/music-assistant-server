@@ -60,7 +60,7 @@ from music_assistant.helpers.throttle_retry import (
     throttle_with_retries,
 )
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT, MusicProvider
 
 if TYPE_CHECKING:
     from aiohttp import ClientResponse
@@ -191,14 +191,16 @@ class NugsProvider(MusicProvider):
 
     @use_cache(3600 * 24 * 14, allow_expired_cache=True)  # Cache for 14 days
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get a list of all albums for the given artist."""
+        """Get a list of albums for the given artist."""
         params = {
             "artistIds": prov_artist_id,
             "contentType": "any",
         }
         return [
             self._parse_album(item)
-            for item in await self._get_all_items("catalog", "releases/recent", **params)
+            for item in await self._get_all_items(
+                "catalog", "releases/recent", max_items=ARTIST_ALBUMS_LIMIT, **params
+            )
             if (item and item["id"])
         ]
 
@@ -277,18 +279,21 @@ class NugsProvider(MusicProvider):
                 translation_key="nugs_popular_shows",
                 item_id="nugs_popular_shows",
                 provider=self.instance_id,
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 name="Recommended Shows",
                 translation_key="nugs_recommended_shows",
                 item_id="nugs_recommended_shows",
                 provider=self.instance_id,
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 name="Recent Shows",
                 translation_key="nugs_recent_shows",
                 item_id="nugs_recent_shows",
                 provider=self.instance_id,
+                enabled_by_default=True,
             ),
         ]
 
@@ -307,18 +312,6 @@ class NugsProvider(MusicProvider):
             return UniqueList()
         return folder.items
 
-    async def _cache_tracks(self, tracks: list[Track], *, search_results: bool = False) -> None:
-        """Cache tracks or partial search results for later lookup by get_track."""
-        prefix = "nugs_search_track" if search_results else "nugs_track"
-        for track in tracks:
-            await self.mass.cache.set(
-                f"{prefix}_{track.item_id}",
-                track.to_dict(),
-                expiration=3600 * 24 if search_results else 3600 * 24 * 14,
-                provider=self.instance_id,
-                persistent=not search_results,
-            )
-
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return the content details for the given track when it will be streamed."""
         stream_url = await self._get_stream_url(item_id)
@@ -331,6 +324,52 @@ class NugsProvider(MusicProvider):
             stream_type=StreamType.HTTP,
             path=stream_url,
         )
+
+    async def login(self) -> Any:
+        """Login to nugs.net and return the token."""
+        if self._auth_token and (self._token_expiry > time()):
+            return self._auth_token
+        if not self.get_setup_value(CONF_USERNAME) or not self.get_setup_value(CONF_PASSWORD):
+            msg = "Invalid login credentials"
+            raise LoginFailed(msg)
+        login_data = {
+            "username": self.get_setup_value(CONF_USERNAME),
+            "password": self.get_setup_value(CONF_PASSWORD),
+            "scope": "offline_access nugsnet:api nugsnet:legacyapi openid profile email",
+            "grant_type": "password",
+            "client_id": "Eg7HuH873H65r5rt325UytR5429",
+        }
+        token = None
+        url = "https://id.nugs.net/connect/token"
+        timeout = ClientTimeout(total=120)
+        async with (
+            self.mass.http_session.post(
+                url, data=login_data, ssl=True, timeout=timeout
+            ) as response,
+        ):
+            # Handle errors
+            if response.status == 401:
+                raise LoginFailed("Invalid Nugs.net username or password")
+            # handle temporary server error
+            if response.status in (502, 503):
+                raise ResourceTemporarilyUnavailable(backoff_time=30)
+            response.raise_for_status()
+            token = await response.json()
+            self._auth_token = token["access_token"]
+            self._token_expiry = time() + token["expires_in"]
+        return token["access_token"]
+
+    async def _cache_tracks(self, tracks: list[Track], *, search_results: bool = False) -> None:
+        """Cache tracks or partial search results for later lookup by get_track."""
+        prefix = "nugs_search_track" if search_results else "nugs_track"
+        for track in tracks:
+            await self.mass.cache.set(
+                f"{prefix}_{track.item_id}",
+                track.to_dict(),
+                expiration=3600 * 24 if search_results else 3600 * 24 * 14,
+                provider=self.instance_id,
+                persistent=not search_results,
+            )
 
     def _parse_artist(self, artist_obj: dict[str, Any]) -> Artist:
         """Parse nugs artist object to generic layout."""
@@ -402,20 +441,20 @@ class NugsProvider(MusicProvider):
                     remotely_accessible=True,
                 )
             )
-        year = album_obj.get("performanceDateYear")
-        if not year:
-            # studio albums carry no performance date; releases spell their date
-            # albumReleaseDate (2000-01-01T00:00:00), shows/{id} releaseDateFormatted (2000/01/01)
-            date = (
-                album_obj.get("performanceDate")
-                or album_obj.get("albumReleaseDate")
-                or album_obj.get("albumreleaseDate")
-                or album_obj.get("releaseDateFormatted")
-            )
-            if date and (year_match := re.match(r"\d{4}", date)):
-                year = year_match[0]
-        if year:
+        # studio albums carry no performance date; releases spell their dates 2000-01-01T00:00:00,
+        # shows/{id} performanceDate 01/01/2000 and releaseDateFormatted 2000/01/01
+        date = (
+            album_obj.get("performanceDate")
+            or album_obj.get("albumReleaseDate")
+            or album_obj.get("albumreleaseDate")
+            or album_obj.get("releaseDateFormatted")
+        )
+        if date and (release_date := _parse_date(date)):
+            album.metadata.release_date = release_date
+        if year := album_obj.get("performanceDateYear"):
             album.year = int(year)
+        elif album.metadata.release_date:
+            album.year = album.metadata.release_date.year
 
         # No album type info in this provider so try and infer it
         album.album_type = infer_album_type(album.name, album.version)
@@ -873,40 +912,6 @@ class NugsProvider(MusicProvider):
             name=name,
         )
 
-    async def login(self) -> Any:
-        """Login to nugs.net and return the token."""
-        if self._auth_token and (self._token_expiry > time()):
-            return self._auth_token
-        if not self.get_setup_value(CONF_USERNAME) or not self.get_setup_value(CONF_PASSWORD):
-            msg = "Invalid login credentials"
-            raise LoginFailed(msg)
-        login_data = {
-            "username": self.get_setup_value(CONF_USERNAME),
-            "password": self.get_setup_value(CONF_PASSWORD),
-            "scope": "offline_access nugsnet:api nugsnet:legacyapi openid profile email",
-            "grant_type": "password",
-            "client_id": "Eg7HuH873H65r5rt325UytR5429",
-        }
-        token = None
-        url = "https://id.nugs.net/connect/token"
-        timeout = ClientTimeout(total=120)
-        async with (
-            self.mass.http_session.post(
-                url, data=login_data, ssl=True, timeout=timeout
-            ) as response,
-        ):
-            # Handle errors
-            if response.status == 401:
-                raise LoginFailed("Invalid Nugs.net username or password")
-            # handle temporary server error
-            if response.status in (502, 503):
-                raise ResourceTemporarilyUnavailable(backoff_time=30)
-            response.raise_for_status()
-            token = await response.json()
-            self._auth_token = token["access_token"]
-            self._token_expiry = time() + token["expires_in"]
-        return token["access_token"]
-
     @throttle_with_retries
     async def _get_data(self, /, nugs_api: str, endpoint: str, **kwargs: Any) -> Any:
         """Return the requested data from one of various nugs.net API."""
@@ -959,7 +964,7 @@ class NugsProvider(MusicProvider):
             raise InvalidDataError(f"Nugs API request failed with HTTP {response.status}")
 
     async def _get_all_items(
-        self, nugs_api: str, endpoint: str, **kwargs: Any
+        self, nugs_api: str, endpoint: str, max_items: int | None = None, **kwargs: Any
     ) -> list[dict[str, Any]]:
         limit = 100
         offset = 0
@@ -971,10 +976,10 @@ class NugsProvider(MusicProvider):
             result = await self._get_data(nugs_api, endpoint, **kwargs)
             total = result["total"]
             all_items += result["items"]
-            if total <= offset + limit:
+            if total <= offset + limit or (max_items is not None and len(all_items) >= max_items):
                 break
             offset += limit
-        return all_items
+        return all_items[:max_items]
 
     @use_cache(3600 * 4, base_class=RecommendationFolder)  # Cache for 4 hours
     async def _get_recommendation_folder(self, item_id: str) -> RecommendationFolder | None:
@@ -1003,3 +1008,13 @@ class NugsProvider(MusicProvider):
             albums = [self._parse_album(item) for item in recent_data["items"]]
         folder.items = UniqueList(albums)
         return folder
+
+
+def _parse_date(date: str) -> datetime | None:
+    """Return the date in any of the spellings of the Nugs API, None when it has another."""
+    with suppress(ValueError):
+        return datetime.fromisoformat(date).replace(tzinfo=UTC)
+    for date_format in ("%m/%d/%Y", "%Y/%m/%d"):
+        with suppress(ValueError):
+            return datetime.strptime(date, date_format).replace(tzinfo=UTC)
+    return None

@@ -20,6 +20,7 @@ from music_assistant_models.errors import PlayerUnavailableError
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
@@ -34,6 +35,7 @@ def _fake_controller() -> MagicMock:
         corrected_elapsed_time=42.0,
     )
     fake = MagicMock()
+    use_queue_id_binding(fake)
     data = PlayerQueueData(queue=cast("PlayerQueue", queue))
     data.session_id = "sess-1"
     fake._queue_data = {"q": data}
@@ -41,8 +43,12 @@ def _fake_controller() -> MagicMock:
         side_effect=lambda qid: d.queue if (d := fake._queue_data.get(qid)) else None
     )
     fake.mass.players._handle_cmd_stop = AsyncMock()
+    fake.mass.players.get_player.return_value.offline_by_power_control = False
     fake._cancel_pending_playback = partial(
         PlayerQueuesController._cancel_pending_playback, cast("PlayerQueuesController", fake)
+    )
+    fake._end_session = partial(
+        PlayerQueuesController._end_session, cast("PlayerQueuesController", fake)
     )
 
     def _close_coro(target: Any, **_kwargs: Any) -> None:
@@ -97,6 +103,19 @@ async def test_a_player_that_cannot_be_stopped_still_loses_its_session() -> None
 
     assert fake._queue_data["q"].session_id is None
     fake.mass.streams.audio_processing.clear.assert_called_once_with("q", "sess-1")
+    fake._cleanup_queue_audio_data.assert_called_once_with("q", "sess-1")
+
+
+@pytest.mark.asyncio
+async def test_a_switched_off_player_is_not_stopped_but_loses_its_session() -> None:
+    """A player switched off at its power control has nothing to stop; its session still ends."""
+    fake = _fake_controller()
+    fake.mass.players.get_player.return_value.offline_by_power_control = True
+
+    await _stop(fake)
+
+    fake.mass.players._handle_cmd_stop.assert_not_awaited()
+    assert fake._queue_data["q"].session_id is None
     fake._cleanup_queue_audio_data.assert_called_once_with("q", "sess-1")
 
 

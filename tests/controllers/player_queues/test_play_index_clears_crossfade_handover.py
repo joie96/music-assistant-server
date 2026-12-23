@@ -11,6 +11,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "sonos-1"
 PROVIDER = "spotify--1"
@@ -38,7 +39,7 @@ def _track(item_id: str) -> QueueItem:
 
 def _controller(items: list[QueueItem]) -> PlayerQueuesController:
     """Build a bare controller holding the tracks, with everything beyond the start stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Sonos", available=True, items=len(items)
@@ -46,13 +47,13 @@ def _controller(items: list[QueueItem]) -> PlayerQueuesController:
     ctrl._queue_data = {QUEUE_ID: PlayerQueueData(queue=queue, items=items)}
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl._preload_next_item = Mock()  # type: ignore[method-assign]
-    ctrl._cleanup_stale_queue_buffers = Mock()  # type: ignore[method-assign]
     ctrl._load_item = AsyncMock()  # type: ignore[method-assign]
     ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
     ctrl._set_transitioning = Mock()  # type: ignore[method-assign]
     ctrl.player_media_from_queue_item = AsyncMock()  # type: ignore[method-assign]
     ctrl.mark_ended = Mock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
+    ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     ctrl.mass.streams.is_smart_fades_active.return_value = False
     ctrl.mass.players.play_media = AsyncMock()
     return ctrl

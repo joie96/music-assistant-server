@@ -81,9 +81,10 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
         )
         self.mass.players.get_player.side_effect = self.registered_players.get
         self.mass.player_queues.stop = AsyncMock()
-        self.mass.config.get_raw_player_config_value.return_value = True
+        del self.mass.config.get_raw_player_config_value
+        self.disabled_players: set[str] = set()
         self.mass.config.get_base_player_config.side_effect = lambda player_id, provider: (
-            PlayerConfig({}, provider, player_id)
+            PlayerConfig({}, provider, player_id, enabled=player_id not in self.disabled_players)
         )
         self.provider = cast(
             "MashinStreamProvider",
@@ -155,6 +156,14 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
         assert second.player.device_info.identifiers[IdentifierType.UNKNOWN] == "phone"
         assert PlayerFeature.SET_MEMBERS not in first.player.supported_features
         assert not first.player.can_group_with
+
+    async def test_disabled_player_is_not_registered(self) -> None:
+        """Reject a player disabled in storage before it is registered with MA."""
+        binding = DeviceBinding("desktop", "Desktop")
+        self.disabled_players.add(binding.player_id)
+        with pytest.raises(ProtocolViolation, match="Mashin player is disabled"):
+            await self.provider._create_device(binding)
+        self.mass.players.register.assert_not_awaited()
 
     async def test_player_commands_target_only_their_own_session(self) -> None:
         """A player's command must not flow through a provider-global session."""
@@ -334,7 +343,7 @@ class TestProvider(unittest.IsolatedAsyncioTestCase):
         await device._fallback(42, True)
         self.mass.player_queues.seek.assert_awaited_once_with(device.player.player_id, 42)
         self.mass.player_queues.pause.assert_awaited_once_with(device.player.player_id)
-        self.mass.config.get_raw_player_config_value.return_value = False
+        self.disabled_players.add(device.player.player_id)
         with pytest.raises(web.HTTPForbidden):
             await device._check_connection(device.control_request)
 

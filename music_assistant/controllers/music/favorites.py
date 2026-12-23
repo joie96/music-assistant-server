@@ -13,6 +13,7 @@ items themselves happens in the listing queries of the media controllers.
 
 from __future__ import annotations
 
+import builtins
 import time
 from typing import TYPE_CHECKING
 
@@ -176,6 +177,36 @@ class FavoritesStore:
                 provider_keys.add((media_type, row["provider_instance"], row["provider_item_id"]))
         return item_ids, provider_keys
 
+    async def disliked_genre_ids(self, user_id: str) -> builtins.set[int]:
+        """
+        Return the library ids of the genres the given user disliked.
+
+        :param user_id: The user whose disliked genres are returned.
+        """
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_FAVORITES} "
+            "WHERE user_id = :user_id AND media_type = :genre AND favorite = 0",
+            {"user_id": user_id, "genre": MediaType.GENRE.value},
+            limit=0,
+        )
+        return {int(row["item_id"]) for row in rows}
+
+    async def in_disliked_genres(
+        self, user_id: str, tracks: Sequence[Track]
+    ) -> builtins.set[tuple[str, str]]:
+        """
+        Return which of the given tracks are in a genre the given user disliked.
+
+        Which genres a track is in follows the genre controller's tracks_in_genres.
+
+        :param user_id: The user whose disliked genres apply.
+        :param tracks: The candidate tracks.
+        :return: The (provider, item id) of every candidate in a disliked genre.
+        """
+        return await self.mass.music.genres.tracks_in_genres(
+            await self.disliked_genre_ids(user_id), tracks
+        )
+
     async def move_item(self, media_type: MediaType, source_id: int, target_id: int) -> None:
         """
         Move the states of a merged library item onto the item it was merged into.
@@ -317,28 +348,37 @@ async def with_user_favorites[ItemT: MediaItem](
     library_states: dict[tuple[str, int], bool | None] = {}
     source_states: dict[tuple[str, str, str], bool | None] = {}
     if user and items:
+        instances = sorted(
+            {
+                mapping.provider_instance
+                for item in items
+                if item.provider != "library"
+                for mapping in item.provider_mappings
+            }
+        )
+        if instances:
+            source_ids = "mappings.provider_instance, mappings.provider_item_id "
+            source_ids_join = (
+                f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS mappings "
+                "ON mappings.media_type = favorites.media_type "
+                "AND mappings.item_id = favorites.item_id "
+                "AND mappings.provider_instance IN :instances "
+            )
+        else:
+            # library items need no source ids, and joining on an empty IN () would have
+            # SQLite scan every mapping for each state
+            source_ids = "NULL AS provider_instance, NULL AS provider_item_id "
+            source_ids_join = ""
         # one query for the whole list, bound by the states the user holds rather than by the
         # length of the list: each state comes with the source ids of its library item
         rows = await mass.music.database.get_rows_from_query(
             "SELECT favorites.media_type, favorites.item_id, favorites.favorite, "
-            "mappings.provider_instance, mappings.provider_item_id "
-            f"FROM {DB_TABLE_FAVORITES} AS favorites "
-            f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS mappings "
-            "ON mappings.media_type = favorites.media_type "
-            "AND mappings.item_id = favorites.item_id "
-            "AND mappings.provider_instance IN :instances "
+            f"{source_ids}FROM {DB_TABLE_FAVORITES} AS favorites {source_ids_join}"
             "WHERE favorites.user_id = :user_id AND favorites.media_type IN :media_types",
             {
                 "user_id": user.user_id,
                 "media_types": sorted({item.media_type.value for item in items}),
-                "instances": sorted(
-                    {
-                        mapping.provider_instance
-                        for item in items
-                        if item.provider != "library"
-                        for mapping in item.provider_mappings
-                    }
-                ),
+                "instances": instances,
             },
             limit=0,
         )
@@ -369,7 +409,7 @@ async def without_disliked_tracks(
     mass: MusicAssistant, user_id: str | None, tracks: list[Track]
 ) -> list[Track]:
     """
-    Return the given tracks without the ones the user disliked, directly or by album or artist.
+    Return the given tracks without the ones the user disliked, by track, album, artist or genre.
 
     Only for playback Music Assistant picks itself; what a user asks for by name is never
     filtered.
@@ -380,7 +420,11 @@ async def without_disliked_tracks(
     """
     if not user_id or not tracks:
         return tracks
-    return filter_disliked(tracks, await mass.music.favorites.disliked_track_keys(user_id))
+    store = mass.music.favorites
+    tracks = filter_disliked(tracks, await store.disliked_track_keys(user_id))
+    if not (in_disliked_genre := await store.in_disliked_genres(user_id, tracks)):
+        return tracks
+    return [track for track in tracks if (track.provider, track.item_id) not in in_disliked_genre]
 
 
 def filter_disliked(tracks: list[Track], keys: DislikedTrackKeys) -> list[Track]:

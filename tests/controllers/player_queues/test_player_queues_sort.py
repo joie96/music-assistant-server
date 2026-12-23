@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, SortDirection, SortField
+from music_assistant_models.enums import MediaType, PlayerType, SortDirection, SortField
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
@@ -29,6 +29,7 @@ from music_assistant_models.media_items import (
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -333,6 +334,8 @@ def _streaming_resolver(tracks: list[Track]) -> tuple[MediaResolver, list[str], 
     :return: The resolver, the ids of the tracks streamed so far and the playlist's tracks listing.
     """
     mass = MagicMock()
+    mass.players.get_player.return_value.offline_by_power_control = False
+    mass.players.get_player.return_value.type = PlayerType.PLAYER
     streamed: list[str] = []
 
     async def _iter_tracks(*_args: Any, **_kwargs: Any) -> AsyncIterator[Track]:
@@ -406,9 +409,12 @@ async def test_a_sort_the_album_does_not_offer_is_rejected_before_it_is_fetched(
 
 def _controller() -> Any:
     """Build a bare controller with a queue, whose play requests stop at the queue loader."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
+    ctrl.mass.players.get_player.return_value.offline_by_power_control = False
+    ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.logger = MagicMock()
+    ctrl.mass.players.get_playback_owner = lambda player: player  # plays on its own
     ctrl._check_player_permission = MagicMock()  # type: ignore[method-assign]
     ctrl.get = MagicMock()  # type: ignore[method-assign]
     ctrl._handle_play_media = AsyncMock()  # type: ignore[method-assign]

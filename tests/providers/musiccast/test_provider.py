@@ -1,15 +1,18 @@
 """Tests for MusicCast device discovery and player registration."""
 
 import asyncio
-from typing import Any
-from unittest.mock import AsyncMock
+from ipaddress import ip_address
+from typing import Any, Self
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientResponseError
 from aiomusiccast.exceptions import MusicCastConnectionException
+from zeroconf import IPVersion, ServiceStateChange
 
 from music_assistant.helpers.upnp import AVTransport
 from music_assistant.providers.musiccast import provider as provider_module
+from music_assistant.providers.musiccast.constants import MC_DEVICE_INFO_ENDPOINT
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 
 from .conftest import FakeMusicCastDevice, MusicCastNetwork
@@ -57,36 +60,47 @@ async def test_rediscovery_keeps_one_device_per_receiver(
     ] == expected_ips
 
 
-@pytest.mark.parametrize(
-    ("player_id", "expected_registered"),
-    [
-        pytest.param("B___zone2", True, id="known-device"),
-        pytest.param("C___main", False, id="unknown-device"),
-    ],
-)
-async def test_player_enabled_again(
-    network: MusicCastNetwork,
-    monkeypatch: pytest.MonkeyPatch,
-    player_id: str,
-    expected_registered: bool,
+async def test_discovery_attaches_a_zone_enabled_again(
+    network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A re-enabled player of a known device gets registered without a rediscovery."""
-    monkeypatch.setattr(MusicCastPlayer, "setup", AsyncMock())
+    """A re-enabled zone of a known device is attached again; the attached zones are left alone."""
+    setup = AsyncMock()
+    monkeypatch.setattr(MusicCastPlayer, "setup", setup)
+    disabled = network.registry.pop("B___zone2")
+
+    await network.provider.discover_players()
+
+    network.mass.players.register.assert_called_once()
+    setup.assert_awaited_once()
+    player = network.registry["B___zone2"]
+    assert player is not disabled
+    assert player.physical_device is network.provider.musiccast_player_helpers["B"].physical_device
+    assert network.player("B___zone2") is player
+
+    await network.provider.discover_players()
+
+    network.mass.players.register.assert_called_once()
+
+
+async def test_discovery_leaves_a_disabled_zone_alone(
+    network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zone whose player is disabled is neither set up nor attached by a discovery."""
+    setup = AsyncMock()
+    monkeypatch.setattr(MusicCastPlayer, "setup", setup)
     network.registry.pop("B___zone2")
+    network.disabled.add("B___zone2")
 
-    network.provider.on_player_enabled(player_id)
-    await asyncio.gather(*network.tasks)
+    await network.provider.discover_players()
 
-    assert (player_id in network.registry) is expected_registered
-    if expected_registered:
-        physical_device = network.provider.musiccast_player_helpers["B"].physical_device
-        assert network.registry[player_id].physical_device is physical_device
+    setup.assert_not_awaited()
+    network.mass.players.register.assert_not_called()
 
 
 async def test_player_enabled_while_receiver_unreachable(
     network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A main re-enabled while its receiver is unreachable still gets registered."""
+    """A main re-enabled while its receiver is unreachable still gets attached."""
     monkeypatch.setattr(
         AVTransport, "get_media_info", AsyncMock(side_effect=ClientError("unreachable"))
     )
@@ -99,8 +113,7 @@ async def test_player_enabled_while_receiver_unreachable(
     )
     network.registry.pop("B___main")
 
-    network.provider.on_player_enabled("B___main")
-    await asyncio.gather(*network.tasks)
+    await network.provider.discover_players()
 
     assert network.registry["B___main"].physical_device.device is device
 
@@ -136,7 +149,7 @@ async def test_rediscovery_with_failing_zone_keeps_registrations(
 async def test_player_enabled_during_rediscovery(
     network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A rediscovery while a re-enabled player sets up leaves the player on the new device."""
+    """A rediscovery while a re-enabled zone sets up leaves the zone on the new device."""
     monkeypatch.setattr(provider_module, "MusicCastDevice", _DiscoveredDevice)
     release_first_setup = asyncio.Event()
     setups: list[MusicCastPlayer] = []
@@ -150,7 +163,7 @@ async def test_player_enabled_during_rediscovery(
     network.registry.pop("B___zone2")
     network.player("B___main")._attr_available = False
 
-    network.provider.on_player_enabled("B___zone2")
+    discovery = asyncio.ensure_future(network.provider.discover_players())
     await asyncio.sleep(0)
     rediscovery = asyncio.ensure_future(
         network.provider._device_discovered(
@@ -161,8 +174,145 @@ async def test_player_enabled_during_rediscovery(
     )
     await asyncio.sleep(0.01)
     release_first_setup.set()
-    await asyncio.gather(rediscovery, *network.tasks)
+    await asyncio.gather(rediscovery, discovery, *network.tasks)
 
     physical_device = network.provider.musiccast_player_helpers["B"].physical_device
     assert physical_device.device.ip == "192.168.1.21"
     assert network.registry["B___zone2"].physical_device is physical_device
+
+
+DESCRIPTION_URL_B = "http://192.168.1.20:49154/MediaRenderer/desc.xml"
+
+
+@pytest.mark.parametrize(
+    "removed_zones",
+    [
+        pytest.param(["main"], id="main"),
+        pytest.param(["zone2"], id="zone2"),
+        pytest.param(["main", "zone2", "zone3"], id="all-zones"),
+    ],
+)
+async def test_removed_player_found_again_as_new_player(
+    network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch, removed_zones: list[str]
+) -> None:
+    """A removed zone of a receiver still on the network is registered anew on its next discovery."""
+    monkeypatch.setattr(provider_module, "MusicCastDevice", _DiscoveredDevice)
+    monkeypatch.setattr(MusicCastPlayer, "setup", AsyncMock())
+    previous_device = network.player("B___main").physical_device
+    previous_device.device.upnp_description = DESCRIPTION_URL_B
+    removed = {zone: network.registry.pop(f"B___{zone}") for zone in removed_zones}
+    for player in removed.values():
+        await player.on_remove()
+    # the other zones keep the device until the receiver is set up again, a receiver without
+    # a zone in use lets go of it right away
+    in_use = len(removed) < 3
+    assert (previous_device in network.provider.mc_controller.physical_devices) is in_use
+    assert ("B" in network.provider.musiccast_player_helpers) is in_use
+    assert all(
+        player.physical_device is previous_device
+        for player_id, player in network.registry.items()
+        if player_id.startswith("B___")
+    )
+
+    await network.provider._device_discovered(
+        device_id="B", device_ip="192.168.1.20", description_url=DESCRIPTION_URL_B
+    )
+
+    physical_device = network.provider.musiccast_player_helpers["B"].physical_device
+    assert physical_device is not previous_device
+    for zone in ("main", "zone2", "zone3"):
+        assert network.registry[f"B___{zone}"].physical_device is physical_device
+    for zone, player in removed.items():
+        assert network.registry[f"B___{zone}"] is not player
+    assert network.provider.mc_controller.physical_devices == [
+        network.provider.musiccast_player_helpers["A"].physical_device,
+        physical_device,
+    ]
+
+
+class _FakeResponse:
+    """Response of a device that answers with a status and a json body, or not at all."""
+
+    def __init__(self, status: int, body: dict[str, Any] | None, raise_for_status: bool) -> None:
+        self.status = status
+        self._body = body
+        self._raise_for_status = raise_for_status
+
+    async def __aenter__(self) -> Self:
+        if self._body is None:
+            raise ClientError("unreachable")
+        if self._raise_for_status and self.status >= 400:
+            raise ClientResponseError(MagicMock(), (), status=self.status)
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    async def json(self) -> dict[str, Any]:
+        assert self._body is not None
+        return self._body
+
+
+class _FakeSession:
+    """Session that serves the device info and the UPnP description of one receiver."""
+
+    def __init__(self, device_info: dict[str, Any] | None, description_status: int) -> None:
+        self.device_info = device_info
+        self.description_status = description_status
+
+    def get(self, url: str, raise_for_status: bool = False) -> _FakeResponse:
+        if url.endswith(MC_DEVICE_INFO_ENDPOINT):
+            return _FakeResponse(200, self.device_info, raise_for_status)
+        return _FakeResponse(self.description_status, {}, raise_for_status)
+
+
+@pytest.mark.parametrize(
+    ("ip", "device_info", "description_status", "expected_discovered"),
+    [
+        pytest.param(
+            "192.168.1.30",
+            {"device_id": "C"},
+            200,
+            [("C", "192.168.1.30", "http://192.168.1.30:49154/MediaRenderer/desc.xml")],
+            id="receiver",
+        ),
+        pytest.param(
+            "2001:db8::30",
+            {"device_id": "C"},
+            200,
+            [("C", "2001:db8::30", "http://[2001:db8::30]:49154/MediaRenderer/desc.xml")],
+            id="receiver-on-ipv6",
+        ),
+        pytest.param("192.168.1.30", None, 200, [], id="unreachable"),
+        pytest.param("192.168.1.30", {}, 200, [], id="no-device-id"),
+        pytest.param("192.168.1.30", {"device_id": "C"}, 404, [], id="no-upnp-description"),
+    ],
+)
+async def test_mdns_discovery_checks_the_device(
+    network: MusicCastNetwork,
+    monkeypatch: pytest.MonkeyPatch,
+    ip: str,
+    device_info: dict[str, Any] | None,
+    description_status: int,
+    expected_discovered: list[tuple[str, str, str]],
+) -> None:
+    """Only a device with a MusicCast id and a UPnP description is set up."""
+    network.mass.http_session = _FakeSession(device_info, description_status)
+    discovered: list[tuple[str, str, str]] = []
+
+    async def _device_discovered(device_id: str, device_ip: str, description_url: str) -> None:
+        discovered.append((device_id, device_ip, description_url))
+
+    monkeypatch.setattr(network.provider, "_device_discovered", _device_discovered)
+    address = ip_address(ip)
+    address_version = IPVersion.V4Only if address.version == 4 else IPVersion.V6Only
+    info = MagicMock()
+    info.ip_addresses_by_version.side_effect = lambda version: (
+        [address] if version == address_version else []
+    )
+
+    await network.provider.on_mdns_service_state_change(
+        "receiver._http._tcp.local.", ServiceStateChange.Added, info
+    )
+
+    assert discovered == expected_discovered
