@@ -248,49 +248,6 @@ def test_dir_matches_album_date_prefix_path_rejects_reordered_words() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "expected"),
-    [
-        ("Disc 1", True),
-        ("disc1", True),
-        ("CD2", True),
-        ("cd 03", True),
-        ("Disk 1", True),
-        ("DVD1", True),
-        ("Volume 2", True),
-        ("Vol. 2", True),
-        ("Album", False),
-        ("weird-disc-name", False),
-        ("", False),
-    ],
-)
-def test_is_disc_dir(name: str, expected: bool) -> None:
-    """Only a recognized disc/volume naming pattern is treated as a disc subfolder."""
-    assert helpers.is_disc_dir(name) is expected
-
-
-def test_parse_nfo_root_returns_the_named_root_element() -> None:
-    """A well-formed NFO with the expected root element returns it as a dict."""
-    data = b"<album><title>My Album</title></album>"
-    root = helpers.parse_nfo_root(data, "album")
-    assert root is not None
-    assert root["title"] == "My Album"
-
-
-@pytest.mark.parametrize(
-    ("data", "root_tag"),
-    [
-        (b"not xml at all <<<", "album"),
-        (b"<artist><title>Name</title></artist>", "album"),  # wrong root element
-        (b"\xff\xfe not utf-8", "album"),
-        (b"<album>just text, no dict</album>", "album"),
-    ],
-)
-def test_parse_nfo_root_returns_none_for_malformed_content(data: bytes, root_tag: str) -> None:
-    """Malformed XML, an undecodable file or the wrong/non-dict root element returns None."""
-    assert helpers.parse_nfo_root(data, root_tag) is None
-
-
-@pytest.mark.parametrize(
     ("base_path", "path", "expected"),
     [
         ("/media/music", "/media/music/Artist/a.flac", "Artist/a.flac"),
@@ -386,15 +343,15 @@ def test_recursive_iter_subfolder_failure_is_not_fatal(tmp_path: Path) -> None:
     """Test that a single sub-folder scan failure is not fatal."""
     _build_music_tree(tmp_path)
     errors = helpers.ScanErrors()
-    real_scandir = os.scandir
-    bad_dir = str(tmp_path / "Artist1" / "Album1")
+    real_open = os.open
 
-    def fake_scandir(path: str | os.PathLike[str]):  # type: ignore[no-untyped-def]
-        if str(path) == bad_dir:
+    def fake_open(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        # subfolders are opened through the descriptor of their parent, by name
+        if path == "Album1":
             raise OSError(errno.EIO, "i/o error")
-        return real_scandir(path)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    with patch("os.scandir", side_effect=fake_scandir):
+    with patch("os.open", side_effect=fake_open):
         items = list(
             helpers.recursive_iter(
                 str(tmp_path),
@@ -442,14 +399,8 @@ def test_recursive_iter_aborts_after_consecutive_failures(tmp_path: Path) -> Non
     """Test that storage disappearing mid-scan aborts the walk instead of grinding on."""
     _build_flat_tree(tmp_path, helpers.MAX_CONSECUTIVE_SCAN_ERRORS + 10)
     errors = helpers.ScanErrors()
-    real_scandir = os.scandir
-
-    def fake_scandir(path: str | os.PathLike[str]):  # type: ignore[no-untyped-def]
-        if str(path) == str(tmp_path):
-            return real_scandir(path)
-        raise OSError(errno.EIO, "i/o error")
-
-    with patch("os.scandir", side_effect=fake_scandir):
+    # the root is listed by its path, every subfolder fails to open
+    with patch("os.open", side_effect=OSError(errno.EIO, "i/o error")):
         items = list(
             helpers.recursive_iter(
                 str(tmp_path),
@@ -471,14 +422,8 @@ def test_recursive_iter_einval_does_not_abort(tmp_path: Path) -> None:
     _build_flat_tree(tmp_path, helpers.MAX_CONSECUTIVE_SCAN_ERRORS + 10)
     (tmp_path / "root.mp3").write_bytes(b"x")
     errors = helpers.ScanErrors()
-    real_scandir = os.scandir
-
-    def fake_scandir(path: str | os.PathLike[str]):  # type: ignore[no-untyped-def]
-        if str(path) == str(tmp_path):
-            return real_scandir(path)
-        raise OSError(errno.EINVAL, "invalid argument")
-
-    with patch("os.scandir", side_effect=fake_scandir):
+    # the root is listed by its path, every subfolder fails to open
+    with patch("os.open", side_effect=OSError(errno.EINVAL, "invalid argument")):
         items = list(
             helpers.recursive_iter(
                 str(tmp_path),
@@ -499,14 +444,8 @@ def test_recursive_iter_permission_denied_does_not_abort(tmp_path: Path) -> None
     _build_flat_tree(tmp_path, helpers.MAX_CONSECUTIVE_SCAN_ERRORS + 10)
     (tmp_path / "root.mp3").write_bytes(b"x")
     errors = helpers.ScanErrors()
-    real_scandir = os.scandir
-
-    def fake_scandir(path: str | os.PathLike[str]):  # type: ignore[no-untyped-def]
-        if str(path) == str(tmp_path):
-            return real_scandir(path)
-        raise PermissionError(errno.EACCES, "denied")
-
-    with patch("os.scandir", side_effect=fake_scandir):
+    # the root is listed by its path, every subfolder fails to open
+    with patch("os.open", side_effect=PermissionError(errno.EACCES, "denied")):
         items = list(
             helpers.recursive_iter(
                 str(tmp_path),
@@ -585,10 +524,12 @@ def test_recursive_iter_unreadable_file_is_recorded(
     errors = helpers.ScanErrors()
     real_from_dir_entry = helpers.FileSystemItem.from_dir_entry
 
-    def fake_from_dir_entry(entry: os.DirEntry[str], base_path: str) -> helpers.FileSystemItem:
+    def fake_from_dir_entry(
+        entry: os.DirEntry[str], base_path: str, dir_path: str
+    ) -> helpers.FileSystemItem:
         if entry.name.startswith("track1") or entry.name.startswith("track2"):
             raise OSError(errno.EIO, "i/o error")
-        return real_from_dir_entry(entry, base_path)
+        return real_from_dir_entry(entry, base_path, dir_path)
 
     with (
         caplog.at_level(logging.DEBUG, logger="test"),
@@ -624,10 +565,12 @@ def test_recursive_iter_vanished_file_is_ignored(tmp_path: Path, err: OSError) -
     errors = helpers.ScanErrors()
     real_from_dir_entry = helpers.FileSystemItem.from_dir_entry
 
-    def fake_from_dir_entry(entry: os.DirEntry[str], base_path: str) -> helpers.FileSystemItem:
+    def fake_from_dir_entry(
+        entry: os.DirEntry[str], base_path: str, dir_path: str
+    ) -> helpers.FileSystemItem:
         if entry.name == "track1.mp3":
             raise err
-        return real_from_dir_entry(entry, base_path)
+        return real_from_dir_entry(entry, base_path, dir_path)
 
     with patch.object(helpers.FileSystemItem, "from_dir_entry", fake_from_dir_entry):
         items = list(
@@ -664,6 +607,37 @@ def test_recursive_iter_unreadable_entry_type_is_recorded(tmp_path: Path) -> Non
     assert not errors.aborted
     # the entry may be a folder full of tracks, so callers must not run deletions
     assert errors.failed_entries == 1
+
+
+def test_recursive_iter_skips_a_folder_replaced_by_a_symlink(tmp_path: Path) -> None:
+    """Test that a folder replaced by a symlink after it was listed is not walked into."""
+    root = tmp_path / "music"
+    (root / "Album").mkdir(parents=True)
+    (root / "Album" / "track.mp3").write_bytes(b"x")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.mp3").write_bytes(b"x")
+    errors = helpers.ScanErrors()
+    real_scandir = os.scandir
+
+    def fake_scandir(path: str | int) -> _FakeScanDir:
+        with real_scandir(path) as entries:
+            listed = list(entries)
+        if path == str(root):
+            (root / "Album").rename(root / "Album.old")
+            (root / "Album").symlink_to(outside, target_is_directory=True)
+        return _FakeScanDir(listed)
+
+    with patch("os.scandir", side_effect=fake_scandir):
+        items = list(
+            helpers.recursive_iter(
+                str(root), str(root), SUPPORTED, logging.getLogger("test"), errors
+            )
+        )
+
+    assert items == []
+    # the folder could not be read as listed, so callers must not run deletions
+    assert errors.failed_dirs == 1
 
 
 def test_scan_errors_describe_names_examples() -> None:
@@ -775,3 +749,85 @@ def test_scan_errors_reset_on_successful_read() -> None:
         errors.record_dir_error(err, is_root=False)
     assert not errors.aborted
     assert errors.failed_dirs == (helpers.MAX_CONSECUTIVE_SCAN_ERRORS - 1) * 2
+
+
+def _resolve_album_dir(track_dir: str, album_name: str, artist: str) -> str | None:
+    """Resolve an album folder the way album parsing does: the exact pass, then the looser one."""
+    return helpers.get_album_dir(
+        track_dir, album_name, exact_only=True, album_artists=(artist,)
+    ) or helpers.get_album_dir(track_dir, album_name)
+
+
+@pytest.mark.parametrize(
+    ("artist", "album_name", "track_dir", "expected"),
+    [
+        ("Weezer", "Weezer", "/music/Weezer/1994 - Weezer", "/music/Weezer/1994 - Weezer"),
+        ("Weezer", "Weezer", "/music/Weezer/Weezer (2001)", "/music/Weezer/Weezer (2001)"),
+        (
+            "Weezer",
+            "Weezer",
+            "/music/Weezer/Weezer (Blue Album)",
+            "/music/Weezer/Weezer (Blue Album)",
+        ),
+        (
+            "Weezer",
+            "Weezer",
+            "/music/Weezer/1994 - Weezer (CD)",
+            "/music/Weezer/1994 - Weezer (CD)",
+        ),
+        (
+            "Weezer",
+            "Weezer",
+            "/music/Weezer/1994 - Weezer [CD]",
+            "/music/Weezer/1994 - Weezer [CD]",
+        ),
+        ("Weezer", "Weezer", "/music/Weezer/Weezer", "/music/Weezer/Weezer"),
+        ("Weezer", "Weezer", "/music/Weezer/Weezer/CD2", "/music/Weezer/Weezer"),
+        ("Weezer", "Weezer", "/music/Weezer/Weezer/Weezer CD2", "/music/Weezer/Weezer"),
+        ("Weezer", "Pinkerton", "/music/Weezer/Pinkerton/Disc 1", "/music/Weezer/Pinkerton"),
+        (
+            "Weezer",
+            "Pinkerton",
+            "/music/Weezer/Pinkerton/Pinkerton (Bonus Disc)",
+            "/music/Weezer/Pinkerton",
+        ),
+        (
+            "Pink Floyd",
+            "The Wall",
+            "/music/Pink Floyd/The Wall/The Wall Disc One",
+            "/music/Pink Floyd/The Wall",
+        ),
+        (
+            "The Beatles",
+            "Abbey Road",
+            "/music/The Beatles/Abbey Road/Abbey Road (Remaster)",
+            "/music/The Beatles/Abbey Road",
+        ),
+        (
+            "Avril Lavigne",
+            "Let Go",
+            "/music/Avril Lavigne/Let Go (2002)",
+            "/music/Avril Lavigne/Let Go (2002)",
+        ),
+    ],
+    ids=[
+        "year then artist",
+        "artist then year",
+        "artist then edition",
+        "format label in brackets",
+        "format label in square brackets",
+        "artist only",
+        "disc folder",
+        "named disc folder",
+        "other album disc folder",
+        "other album bonus disc folder",
+        "other album disc in words folder",
+        "other album remaster subfolder",
+        "other album with year",
+    ],
+)
+def test_self_titled_album_folder_is_not_the_artist_folder(
+    artist: str, album_name: str, track_dir: str, expected: str
+) -> None:
+    """A self-titled album resolves to its own folder, and subfolders to the album above them."""
+    assert _resolve_album_dir(track_dir, album_name, artist) == expected

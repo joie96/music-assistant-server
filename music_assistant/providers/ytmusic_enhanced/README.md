@@ -85,7 +85,9 @@ cache lock, so existing cache hits remain accessible. Publication and LRU evicti
 are serialized to preserve the retained-size limit; temporary files from up to
 three simultaneous downloads require additional disk space. Music Assistant's
 three playback-source slots remain separate from this network-operation limit.
-yt-dlp remains dynamically installed as in the original provider, and no PO-token
+Provider initialization requests a yt-dlp upgrade independently of server releases.
+If the upgrade fails, an installed version is reused. Restart Music Assistant to
+use the new version if yt-dlp was already loaded in the server process. No PO-token
 plugin is installed.
 
 ## Logging

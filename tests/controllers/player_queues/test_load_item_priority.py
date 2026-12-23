@@ -16,6 +16,7 @@ from music_assistant.helpers.throttle_retry import (
     current_priority,
     request_priority,
 )
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue-1"
 
@@ -55,7 +56,7 @@ def _controller(item: QueueItem, seen: list[RequestPriority]) -> PlayerQueuesCon
         seen.append(current_priority())
         return MagicMock(duration=None)
 
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     controller._queue_data = {
         QUEUE_ID: PlayerQueueData(
@@ -74,6 +75,7 @@ def _controller(item: QueueItem, seen: list[RequestPriority]) -> PlayerQueuesCon
     mass.music.get_item_by_uri = AsyncMock(return_value=item.media_item)
     mass.streams.audio.get_stream_details = AsyncMock(side_effect=_get_stream_details)
     controller.mass = mass
+    mass.player_queues = controller
     return controller
 
 

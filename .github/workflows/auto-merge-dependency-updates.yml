@@ -1,13 +1,15 @@
 # Auto approve and merge dependency update PRs
-# for the frontend and models packages.
+# for the frontend and models packages and the base image.
 
 name: Auto-merge dependency updates
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
     branches:
       - dev
+      # only base image bumps, from the Refresh base images workflow
+      - stable
   push:
     branches:
       - dev
@@ -20,9 +22,12 @@ env:
   EXPECTED_APP_BOT_ID: "304008617"
   EXPECTED_APP_SLUG: musicassistant-bot
   EXPECTED_APP_INSTALLATION_ID: "146062122"
+  # A pin in pyproject.toml or requirements_all.txt format: models by version from PyPI,
+  # the frontend wheel by URL and sha256 from its GitHub release
+  PIN_LINE: '^[+-][[:space:]]*"?music-assistant-(models==[0-9][0-9a-zA-Z.]*|frontend @ https://github\.com/music-assistant/frontend/releases/download/[0-9][0-9a-zA-Z.]*/music_assistant_frontend-[0-9][0-9a-zA-Z.]*-py3-none-any\.whl#sha256=[0-9a-f]{64})"?,?[[:space:]]*$'
 
-# CRITICAL SECURITY: This workflow uses pull_request_target which runs in the context
-# of the base repository and has access to secrets. Multiple security checks ensure
+# CRITICAL SECURITY: On a pull request from a branch of this repository, this workflow
+# runs with secrets and a write token. Multiple security checks ensure
 # only trusted automation PRs are auto-merged.
 
 jobs:
@@ -31,12 +36,14 @@ jobs:
     runs-on: ubuntu-latest
     # Only run if branch name matches the expected pattern
     if: |
-      github.event_name == 'pull_request_target' && (
+      github.event_name == 'pull_request' && (
         startsWith(github.event.pull_request.head.ref, 'auto-update-frontend-') ||
-        startsWith(github.event.pull_request.head.ref, 'auto-update-models-')
+        startsWith(github.event.pull_request.head.ref, 'auto-update-models-') ||
+        startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-')
       )
 
     permissions:
+      checks: read
       contents: write
       pull-requests: write
 
@@ -88,8 +95,16 @@ jobs:
             exit 1
           fi
 
-          if [[ "$BRANCH" != auto-update-frontend-* && "$BRANCH" != auto-update-models-* ]]; then
+          if [[ "$BRANCH" == auto-update-base-image-* ]]; then
+            if [[ "$BRANCH" != "auto-update-base-image-$BASE_BRANCH-"* ]]; then
+              echo "❌ Base image branch $BRANCH does not target $BASE_BRANCH"
+              exit 1
+            fi
+          elif [[ "$BRANCH" != auto-update-frontend-* && "$BRANCH" != auto-update-models-* ]]; then
             echo "❌ Branch name does not match expected pattern: $BRANCH"
+            exit 1
+          elif [ "$BASE_BRANCH" != "dev" ]; then
+            echo "❌ Package updates only go into dev, not $BASE_BRANCH"
             exit 1
           fi
 
@@ -100,6 +115,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
 
       # NOTE: The PR is intentionally never checked out. All validation below
       # uses the GitHub API, so no untrusted code ever reaches this privileged
@@ -157,6 +173,7 @@ jobs:
 
       # Security check 5: Verify only dependency files were changed
       - name: Verify only dependency files were changed
+        if: ${{ !startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-') }}
         run: |
           # Only pyproject.toml and requirements_all.txt should be modified
           CHANGED_FILES=$(gh api "/repos/${{ github.repository }}/pulls/${{ steps.pr.outputs.number }}/files" --paginate --jq '.[].filename')
@@ -183,6 +200,7 @@ jobs:
 
       # Security check 6: Verify changes are only version bumps
       - name: Verify changes are version bumps
+        if: ${{ !startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-') }}
         run: |
           DIFF=$(gh pr diff "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}")
 
@@ -192,7 +210,7 @@ jobs:
           UNEXPECTED=$(echo "$DIFF" \
             | grep -E '^[+-]' \
             | grep -vE '^(\+\+\+|---)' \
-            | grep -vE '^[+-][[:space:]]*"?music-assistant-(frontend|models)==[0-9][0-9a-zA-Z.]*"?,?[[:space:]]*$' \
+            | grep -vE "$PIN_LINE" \
             || true)
 
           if [[ -n "$UNEXPECTED" ]]; then
@@ -202,7 +220,7 @@ jobs:
           fi
 
           # A pin must be added, not just removed
-          if ! echo "$DIFF" | grep -qE '^\+.*music-assistant-(frontend|models)=='; then
+          if ! echo "$DIFF" | grep -qE '^\+.*music-assistant-(frontend @|models==)'; then
             echo "❌ No added version pin found"
             exit 1
           fi
@@ -213,13 +231,22 @@ jobs:
 
       - name: Determine bumped package
         id: package
+        if: ${{ !startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-') }}
         run: |
           # Extract the package name and version from the added lines of the diff
           DIFF=$(gh pr diff "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" | grep '^+' || true)
 
-          if echo "$DIFF" | grep -q "music-assistant-frontend=="; then
+          if echo "$DIFF" | grep -q "music-assistant-frontend @"; then
             PACKAGE="music-assistant-frontend"
-            VERSION=$(echo "$DIFF" | grep -oP 'music-assistant-frontend==\K[0-9.]+' | head -1)
+            VERSION=$(echo "$DIFF" | grep -oP 'music-assistant-frontend @ https://github\.com/music-assistant/frontend/releases/download/\K[0-9][0-9a-zA-Z.]*' | head -1)
+            SHA256=$(echo "$DIFF" | grep -oP 'music-assistant-frontend @ \S+#sha256=\K[0-9a-f]{64}' | head -1)
+            # Both files must pin the same wheel, and its file name must carry the release version
+            EXPECTED="music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/$VERSION/music_assistant_frontend-$VERSION-py3-none-any.whl#sha256=$SHA256"
+            if echo "$DIFF" | grep "music-assistant-frontend @" | grep -vqF "$EXPECTED"; then
+              echo "❌ The frontend pins do not all point at the $VERSION release wheel"
+              exit 1
+            fi
+            echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
           elif echo "$DIFF" | grep -q "music-assistant-models=="; then
             PACKAGE="music-assistant-models"
             VERSION=$(echo "$DIFF" | grep -oP 'music-assistant-models==\K[0-9.]+' | head -1)
@@ -233,10 +260,35 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Security check 7: Wait for package to be available on PyPI.
+      # Security check 7: The frontend wheel is pinned by sha256, which must be the digest
+      # GitHub reports for that asset on the immutable frontend release.
+      - name: Verify frontend release asset
+        if: steps.package.outputs.package == 'music-assistant-frontend'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.package.outputs.version }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          RELEASE=$(gh api "repos/music-assistant/frontend/releases/tags/$VERSION")
+          if [ "$(jq -r '.draft' <<< "$RELEASE")" != "false" ] || \
+             [ "$(jq -r '.immutable // false' <<< "$RELEASE")" != "true" ]; then
+            echo "❌ Frontend $VERSION is not a published immutable release"
+            exit 1
+          fi
+
+          DIGEST=$(jq -r --arg name "music_assistant_frontend-$VERSION-py3-none-any.whl" \
+            '.assets[] | select(.name == $name and .state == "uploaded") | .digest' <<< "$RELEASE")
+          if [ "$DIGEST" != "sha256:$SHA256" ]; then
+            echo "❌ The pinned sha256 does not match the release asset digest: $DIGEST"
+            exit 1
+          fi
+          echo "✅ The pin matches the frontend $VERSION release wheel"
+
+      # Security check 7: Wait for the models package to be available on PyPI.
       # No GH_TOKEN here and --only-binary: pip may otherwise run sdist build
       # hooks with the step's token in its environment.
       - name: Wait for package availability on PyPI
+        if: steps.package.outputs.package == 'music-assistant-models'
         env:
           PACKAGE: ${{ steps.package.outputs.package }}
           VERSION: ${{ steps.package.outputs.version }}
@@ -290,6 +342,57 @@ jobs:
           echo "  - The version number in the PR is incorrect"
           exit 1
 
+      # Security check 8: A base image bump moves only the pin in the Dockerfile, to a later
+      # patch of the same X.Y that the Refresh base images workflow has already pushed.
+      - name: Verify base image bump
+        if: startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          CHANGED_FILES=$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')
+          if [ "$CHANGED_FILES" != "Dockerfile" ]; then
+            echo "❌ Only the Dockerfile may change, found:"
+            echo "$CHANGED_FILES"
+            exit 1
+          fi
+
+          DIFF_LINES=$(gh pr diff "$PR_NUMBER" -R "$REPOSITORY" \
+            | grep -E '^[+-]' \
+            | grep -vE '^(\+\+\+|---)' \
+            || true)
+          OLD_PATTERN='^-ARG BASE_IMAGE_VERSION=([0-9]+\.[0-9]+)\.([0-9]+)$'
+          NEW_PATTERN='^\+ARG BASE_IMAGE_VERSION=([0-9]+\.[0-9]+)\.([0-9]+)$'
+          if [ "$(wc -l <<< "$DIFF_LINES")" -ne 2 ] || \
+             ! [[ "$(head -n 1 <<< "$DIFF_LINES")" =~ $OLD_PATTERN ]]; then
+            echo "❌ The diff is not a single base image pin change:"
+            echo "$DIFF_LINES"
+            exit 1
+          fi
+          OLD_MINOR=${BASH_REMATCH[1]}
+          OLD_PATCH=${BASH_REMATCH[2]}
+          if ! [[ "$(tail -n 1 <<< "$DIFF_LINES")" =~ $NEW_PATTERN ]] || \
+             [ "${BASH_REMATCH[1]}" != "$OLD_MINOR" ] || \
+             [ "${BASH_REMATCH[2]}" -le "$OLD_PATCH" ]; then
+            echo "❌ The new pin is not a later patch of $OLD_MINOR:"
+            echo "$DIFF_LINES"
+            exit 1
+          fi
+          VERSION="$OLD_MINOR.${BASH_REMATCH[2]}"
+
+          if [ "$BRANCH" != "auto-update-base-image-$BASE_BRANCH-$VERSION" ]; then
+            echo "❌ Branch $BRANCH does not match the new pin $VERSION"
+            exit 1
+          fi
+          if ! docker buildx imagetools inspect "ghcr.io/music-assistant/base:$VERSION" > /dev/null; then
+            echo "❌ Base image $VERSION does not exist"
+            exit 1
+          fi
+          echo "✅ The pin moves to the existing base image $VERSION"
+
       # All security checks passed - approve the PR
       - name: Auto-approve PR
         run: |
@@ -297,11 +400,36 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # stable has no required checks or merge queue, so this waits for the tests itself
+      - name: Wait for the tests on stable
+        if: github.event.pull_request.base.ref == 'stable'
+        timeout-minutes: 120
+        env:
+          # not the merge token: an App token expires after an hour
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for CHECK in lint test; do
+            while true; do
+              RESULT=$(gh api "repos/$REPOSITORY/commits/$HEAD_SHA/check-runs?check_name=$CHECK" \
+                --jq '.check_runs | sort_by(.started_at) | last | "\(.status) \(.conclusion)"')
+              case "$RESULT" in
+                "completed success") break ;;
+                completed*)
+                  echo "❌ $CHECK ended as $RESULT"
+                  exit 1
+                  ;;
+              esac
+              sleep 60
+            done
+          done
+
       # Enqueue with the App token: GitHub never triggers workflows for events caused by
       # GITHUB_TOKEN, so neither the queue's checks nor the discover-stale job below would run.
       - name: Create merge token
         id: merge_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -323,13 +451,24 @@ jobs:
 
       # The merge queue sets the merge method, and --auto enqueues once required checks pass
       - name: Add to merge queue
+        if: github.event.pull_request.base.ref == 'dev'
         run: |
           gh pr merge "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" --auto
         env:
           GH_TOKEN: ${{ steps.merge_token.outputs.token }}
 
+      - name: Merge into stable
+        if: github.event.pull_request.base.ref == 'stable'
+        env:
+          GH_TOKEN: ${{ steps.merge_token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr merge "$PR_NUMBER" -R "$REPOSITORY" --squash --match-head-commit "$HEAD_SHA"
+
       - name: Comment on success
-        if: success()
+        if: success() && github.event.pull_request.base.ref == 'dev'
         run: |
           gh pr comment "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" --body "🤖 This PR has been automatically approved and will be added to the merge queue once all checks pass."
         env:
@@ -384,7 +523,7 @@ jobs:
             EXTRA=$(gh pr diff "$NUMBER" -R "$REPO" \
               | grep -E '^[+-]' \
               | grep -vE '^(\+\+\+|---)' \
-              | grep -vE '^[+-][[:space:]]*"?music-assistant-(frontend|models)==[0-9][0-9a-zA-Z.]*"?,?[[:space:]]*$' \
+              | grep -vE "$PIN_LINE" \
               || true)
             if [ -n "$EXTRA" ]; then
               echo "PR #$NUMBER carries non-pin changes, skipping:"
@@ -447,9 +586,22 @@ jobs:
             exit 1
           fi
 
+          if [[ "$PACKAGE" == "music-assistant-frontend" ]]; then
+            WHEEL="music_assistant_frontend-$VERSION-py3-none-any.whl"
+            DIGEST=$(gh api "repos/music-assistant/frontend/releases/tags/$VERSION" \
+              | jq -r --arg name "$WHEEL" '.assets[] | select(.name == $name) | .digest')
+            if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Refusing to act without a sha256 digest for $WHEEL: '$DIGEST'"
+              exit 1
+            fi
+            PIN="$PACKAGE @ https://github.com/music-assistant/frontend/releases/download/$VERSION/$WHEEL#sha256=${DIGEST#sha256:}"
+          else
+            PIN="$PACKAGE==$VERSION"
+          fi
+
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
           echo "package=$PACKAGE" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "pin=$PIN" >> "$GITHUB_OUTPUT"
           echo "title=$TITLE" >> "$GITHUB_OUTPUT"
 
       - name: Check out dev
@@ -462,15 +614,15 @@ jobs:
         id: pin
         env:
           PACKAGE: ${{ steps.pr.outputs.package }}
-          VERSION: ${{ steps.pr.outputs.version }}
+          PIN: ${{ steps.pr.outputs.pin }}
         run: |
           # in-place edit keeps requirements_all.txt in the order gen_requirements_all produces
-          sed -i.bak "s/$PACKAGE==.*/$PACKAGE==$VERSION\",/" pyproject.toml
-          sed -i.bak "s/$PACKAGE==.*/$PACKAGE==$VERSION/" requirements_all.txt
+          sed -i.bak "s|\"${PACKAGE}[ =].*|\"$PIN\",|" pyproject.toml
+          sed -i.bak "s|^${PACKAGE}[ =].*|$PIN|" requirements_all.txt
           rm -f pyproject.toml.bak requirements_all.txt.bak
 
           if [ -z "$(git status --porcelain)" ]; then
-            echo "dev already pins $PACKAGE==$VERSION, nothing to re-cut"
+            echo "dev already pins $PIN, nothing to re-cut"
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -480,7 +632,7 @@ jobs:
           UNEXPECTED=$(git diff -U0 \
             | grep -E '^[+-]' \
             | grep -vE '^(\+\+\+|---)' \
-            | grep -vE '^[+-][[:space:]]*"?music-assistant-(frontend|models)==[0-9][0-9a-zA-Z.]*"?,?[[:space:]]*$' \
+            | grep -vE "$PIN_LINE" \
             || true)
           if [ -n "$UNEXPECTED" ]; then
             echo "Refusing to push, the pin edit touched more than a version:"
@@ -492,7 +644,7 @@ jobs:
       - name: Create branch token
         if: steps.pin.outputs.changed == 'true'
         id: push_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -516,7 +668,7 @@ jobs:
       - name: Re-cut the branch on top of dev
         if: steps.pin.outputs.changed == 'true'
         # commits through the API, so the author is the App bot and the gate above still passes
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           token: ${{ steps.push_token.outputs.token }}
           commit-message: ${{ steps.pr.outputs.title }}

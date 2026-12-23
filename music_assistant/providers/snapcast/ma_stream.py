@@ -15,8 +15,8 @@ import asyncio
 import random
 import time
 import urllib.parse
-from contextlib import suppress
-from typing import TYPE_CHECKING, cast
+from contextlib import aclosing, suppress
+from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.audio_processing import (
     AudioOutputPlan,
     get_media_session_id,
 )
+from music_assistant.helpers.audio import resolve_output_player_ids
 from music_assistant.helpers.buffered_generator import buffered
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.providers.snapcast.socket_server import SnapcastSocketServer
@@ -35,6 +36,8 @@ from .constants import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant_models.player import PlayerMedia
 
     from music_assistant.helpers.dsp import ComplexFilter
@@ -96,13 +99,18 @@ class SnapcastMAStream:
         self._setup_done = False
         self._is_streaming = False
         self._restart_requested: bool = False
+        # only a restart, or a start that finds a stop in flight, stops without draining,
+        # as nobody listens to the run it replaces
+        self._stop_without_drain: bool = False
         self._stop_requested: bool = False
         self._streaming_started_at: float | None = None
+        self._played_out_at: float | None = None
         self._output_plan: AudioOutputPlan | None = None
 
         self._socket_server: SnapcastSocketServer | None = None
         self._socket_path: str | None = None
         self._streamer_task: asyncio.Task[None] | None = None
+        self._ffmpeg_proc: FFMpeg | None = None
         self._stop_streamer_evt = asyncio.Event()
         self._streamer_started_evt = asyncio.Event()
         self._stop_timer: asyncio.Handle | None = None
@@ -114,6 +122,11 @@ class SnapcastMAStream:
     def source_id(self) -> str | None:
         """Return the source id this stream was created for."""
         return self._source_id
+
+    @property
+    def filter_settings_owner(self) -> str | None:
+        """Return the id of the player whose DSP settings this stream plays with."""
+        return self._filter_settings_owner
 
     @property
     def stream_id(self) -> str | None:
@@ -137,12 +150,10 @@ class SnapcastMAStream:
         """
         if self._streaming_started_at is None:
             return None
-        if self._provider._use_builtin_server:
-            buffer_ms = self._provider._snapcast_server_buffer_size
-            if time.time() - self._streaming_started_at < buffer_ms / 1000.0:
-                return None
-            return self._streaming_started_at + buffer_ms / 1000.0
-        return self._streaming_started_at
+        started_at = self._streaming_started_at + self._get_playback_delay()
+        if time.time() < started_at:
+            return None
+        return started_at
 
     async def setup(self) -> None:
         """
@@ -179,6 +190,7 @@ class SnapcastMAStream:
 
         self.request_stop_stream()
         await self.wait_for_stopped()
+        # a run ends once idle: removing a stream that still reads crashes snapserver (v0.35.0)
         await self._remove_snap_source()
         await self._stop_socket_server()
 
@@ -186,27 +198,37 @@ class SnapcastMAStream:
         """
         Start streaming the configured media to the Snapcast source.
 
+        If the stream is still stopping after a stop request, this ends that run at once and
+        waits until it has finished, so a group attached afterwards does not hear its leftover
+        audio.
+
         Raises:
             RuntimeError: If the streamer task is already running.
         """
         await self.setup()
+        stopping_task: asyncio.Task[None] | None = None
         async with self._lifecycle_lock:
             if self._streamer_task and not self._streamer_task.done():
                 if not allow_restart:
                     raise RuntimeError("streamer already running")
                 if self._stop_requested or self._stop_streamer_evt.is_set():
+                    if not self._restart_requested:
+                        stopping_task = self._streamer_task
                     # stop in flight; _on_streamer_done will start the fresh run
                     self._restart_requested = True
+                    self._end_stopping_run()
                 else:
                     self._restart_if_running()
-                return
-
-            self._stop_requested = False
-            self._restart_requested = False
-            self._stop_streamer_evt.clear()
-            self._streamer_started_evt.clear()
-            self._streamer_task = self._mass.create_task(self._streamer_task_impl())
-            self._streamer_task.add_done_callback(self._on_streamer_done)
+            else:
+                self._stop_requested = False
+                self._restart_requested = False
+                self._stop_streamer_evt.clear()
+                self._streamer_started_evt.clear()
+                self._streamer_task = self._mass.create_task(self._streamer_task_impl())
+                self._streamer_task.add_done_callback(self._on_streamer_done)
+        if stopping_task:
+            # snapserver plays the stopped run's buffered audio until that run has finished
+            await asyncio.wait({stopping_task})
 
     async def wait_for_started(self, timeout_sec: float | None = None) -> None:
         """
@@ -241,6 +263,8 @@ class SnapcastMAStream:
             stream_format,
             output_format,
             handoff_format=stream_format,
+            queue_id=self.media.source_id,
+            session_id=get_media_session_id(self.media),
         )
         self._register_output_plan()
         new_settings = self._output_plan.filter_params
@@ -258,6 +282,7 @@ class SnapcastMAStream:
         """
         self._stop_requested = True
         self._restart_requested = False  # explicit stop cancels any pending restart
+        self._stop_without_drain = False
         self._stop_streamer_evt.set()
 
         self._stop_timer_started_at = None
@@ -334,6 +359,7 @@ class SnapcastMAStream:
             raise RuntimeError("The path to stream to is not set")
 
         self._logger.debug("Start streaming to %s", stream_path)
+        self._played_out_at = None
         self._stop_streamer_evt.clear()
         self._streamer_started_evt.clear()
         if self._filter_settings_owner:
@@ -344,20 +370,24 @@ class SnapcastMAStream:
                 stream_format,
                 output_format,
                 handoff_format=stream_format,
+                queue_id=self.media.source_id,
+                session_id=get_media_session_id(self.media),
             )
             self._register_output_plan()
             self._filter_settings = self._output_plan.filter_params
         stream_format = self._provider.stream_audio_format
         # ffmpeg reads this pipeline at 1x (-re) and snapserver only holds ~1 second,
         # so buffer here to give the source room to hiccup without starving the server
-        audio_source = buffered(
-            self._mass.streams.get_stream(
-                self.media,
-                stream_format,
-                self._filter_settings_owner,
-            ),
-            buffer_size=30,
-            min_buffer_before_yield=1,
+        audio_source = self._track_sent_audio(
+            buffered(
+                self._mass.streams.get_stream(
+                    self.media,
+                    stream_format,
+                    self._filter_settings_owner,
+                ),
+                buffer_size=30,
+                min_buffer_before_yield=1,
+            )
         )
         try:
             async with FFMpeg(
@@ -368,10 +398,19 @@ class SnapcastMAStream:
                 audio_output=stream_path,
                 extra_input_args=["-y", "-re"],
             ) as ffmpeg_proc:
+                self._ffmpeg_proc = ffmpeg_proc
                 wait_ffmpeg = self._mass.create_task(ffmpeg_proc.wait())
                 wait_stop = self._mass.create_task(self._stop_streamer_evt.wait())
                 self._streaming_started_at = time.time()
-                self._streamer_started_evt.set()
+                # refresh the players once playback_started_at is known (after the server buffer)
+                self._mass.call_later(
+                    self._get_playback_delay(),
+                    self._snap_on_stream_update,
+                    task_id=f"snapcast_playback_started_{self.stream_name}",
+                )
+                # a run stopped while FFmpeg started must not release the wait for its replacement
+                if not self._stop_streamer_evt.is_set():
+                    self._streamer_started_evt.set()
                 self._is_streaming = True
 
                 done, pending = await asyncio.wait(
@@ -383,12 +422,16 @@ class SnapcastMAStream:
                     self._logger.debug("Stopping stream %s requested.", self.stream_name)
                     wait_ffmpeg.cancel()
                     await asyncio.gather(wait_ffmpeg, return_exceptions=True)
+                    if self._stop_without_drain:
+                        await ffmpeg_proc.kill()
                     return
 
                 await wait_ffmpeg
                 for t in pending:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+                # switching the group away drops the audio the clients still have buffered
+                await self._wait_played_out()
         except asyncio.CancelledError:
             self._logger.debug("Snapcast stream %s cancelled", self.stream_name)
             raise
@@ -396,9 +439,31 @@ class SnapcastMAStream:
             self._logger.error("Snapcast stream %s error: %s", self.stream_name, err, exc_info=err)
             raise
         finally:
+            self._ffmpeg_proc = None
             self._is_streaming = False
             self._logger.debug("Finished streaming to %s", stream_path)
             await self._wait_stream_idle()
+
+    async def _track_sent_audio(self, audio_source: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
+        """Pass the audio through, tracking when the clients will have played it."""
+        bytes_per_second = self._provider.stream_audio_format.pcm_sample_size
+        async with aclosing(audio_source):
+            async for chunk in audio_source:
+                # a source stall delays everything sent after it
+                earliest_start = time.time() + self._get_playback_delay()
+                self._played_out_at = max(self._played_out_at or 0.0, earliest_start) + (
+                    len(chunk) / bytes_per_second
+                )
+                yield chunk
+
+    async def _wait_played_out(self) -> None:
+        """Wait until the clients played all sent audio, or a stop is requested."""
+        if self._played_out_at is None:
+            return
+        if (remaining := self._played_out_at - time.time()) <= 0:
+            return
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self._stop_streamer_evt.wait(), remaining)
 
     async def _wait_stream_idle(self) -> None:
         """Wait for the Snapcast stream to become idle after streaming ends."""
@@ -412,7 +477,8 @@ class SnapcastMAStream:
                         stream_is_idle = snap_stream.status == "idle"
                     if self._mass.closing or stream_is_idle:
                         break
-                    await asyncio.sleep(0.25)
+                    # a cheap local lookup, and a run that replaces this one waits for it
+                    await asyncio.sleep(0.05)
 
             await asyncio.wait_for(wait_until_idle(), timeout=10.0)
         except TimeoutError:
@@ -441,6 +507,7 @@ class SnapcastMAStream:
             # reset per-run state
             self._restart_requested = False
             self._stop_requested = False
+            self._stop_without_drain = False
             self._stop_streamer_evt.clear()
             self._streamer_started_evt.clear()
 
@@ -460,11 +527,24 @@ class SnapcastMAStream:
 
         self._restart_requested = True
         self._stop_requested = True
+        self._stop_without_drain = True
         self._stop_streamer_evt.set()
+        self._streamer_started_evt.clear()
+        # the group can rejoin before the old run ends; its start must not anchor elapsed time
+        self._streaming_started_at = None
 
         self._stop_timer_started_at = None
         if self._stop_timer:
             self._stop_timer.cancel()
+
+    def _end_stopping_run(self) -> None:
+        """End the run of a stop in flight at once, also when it is already draining."""
+        self._stop_without_drain = True
+        ffmpeg_proc = self._ffmpeg_proc
+        if ffmpeg_proc and ffmpeg_proc.proc and ffmpeg_proc.returncode is None:
+            # a draining run waits in FFMpeg.close(), which reaps the killed process itself
+            with suppress(ProcessLookupError):
+                ffmpeg_proc.proc.kill()
 
     async def _restart_stream_locked(self) -> None:
         """Restart the streamer under the lifecycle lock."""
@@ -515,15 +595,16 @@ class SnapcastMAStream:
         session_id = get_media_session_id(self.media)
         if self._output_plan is None or queue_id is None or session_id is None:
             return
-        player_ids = set(self._output_plan.output_details.player_ids)
+        protocol_ids: set[str] = set()
         if self.snap_stream:
             for group in self._provider._snapserver.groups:
                 if group.stream != self.snap_stream.identifier:
                     continue
                 for client_id in group.clients:
-                    if player_id := self._provider._get_ma_id(client_id):
-                        player_ids.add(player_id)
-        for player_id in player_ids:
+                    if protocol_id := self._provider._get_ma_id(client_id):
+                        protocol_ids.add(protocol_id)
+        player_ids = set(self._output_plan.output_details.player_ids)
+        for player_id in player_ids | resolve_output_player_ids(self._mass, protocol_ids):
             self._mass.streams.audio_processing.update_output(
                 player_id,
                 self._output_plan,
@@ -702,7 +783,7 @@ class SnapcastMAStream:
         for snap_group in self._provider._snapserver.groups:
             if snap_group.stream != self.snap_stream.identifier:
                 continue
-            self._logger.debug(f"Set stream of group {snap_group.name} to default.")
+            self._logger.debug("Set stream of group %s to default.", snap_group.name)
             await snap_group.set_stream("default")
 
         with suppress(KeyError, AttributeError):
@@ -753,8 +834,8 @@ class SnapcastMAStream:
             mass=self._mass,
             queue_id=self._cntrl_queue_id,
             socket_path=socket_path,
-            streamserver_ip=str(self._mass.streams.publish_ip),
-            streamserver_port=cast("int", self._mass.streams.publish_port),
+            streamserver_ip=self._mass.streams.publish_ip,
+            streamserver_port=self._mass.streams.publish_port,
         )
         await socket_server.start()
         self._socket_server = socket_server
@@ -772,3 +853,7 @@ class SnapcastMAStream:
         await self._socket_server.stop()
         self._socket_server = None
         self._logger.debug("Stopped socket server for queue %s", self._cntrl_queue_id)
+
+    def _get_playback_delay(self) -> float:
+        """Return the delay in seconds between streaming start and playback at the clients."""
+        return self._provider._snapcast_server_buffer_size / 1000.0

@@ -6,7 +6,13 @@ from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from aiohttp import client_exceptions
-from music_assistant_models.enums import AlbumType, ExternalID, ImageType, ProviderFeature
+from music_assistant_models.enums import (
+    AlbumType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderFeature,
+)
 from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
@@ -19,7 +25,9 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Album, Artist, Playlist, Track
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.qobuz import SUPPORTED_FEATURES, VARIOUS_ARTISTS_ID, QobuzProvider
+from tests.common import wait_for_cache_writes
 
 # ---------------------------------------------------------------------------
 # Module-level fixture data — API response shapes.
@@ -121,6 +129,16 @@ def mock_provider() -> QobuzProvider:
     return provider
 
 
+@pytest.fixture
+async def cached_provider(
+    mock_provider: QobuzProvider, mass_minimal: MusicAssistant
+) -> QobuzProvider:
+    """Return the QobuzProvider, backed by a real cache."""
+    await mass_minimal.cache._setup_database()
+    mock_provider.mass = mass_minimal
+    return mock_provider
+
+
 class TestParseArtist:
     """Test _parse_artist method."""
 
@@ -164,6 +182,12 @@ class TestParseArtist:
         assert result.name == "Minimal Artist"
         assert result.metadata.description is None
         assert result.metadata.images is None or len(result.metadata.images) == 0
+
+    def test_parse_artist_strips_name(self, mock_provider: QobuzProvider) -> None:
+        """Test surrounding spaces in the artist name are removed."""
+        result = mock_provider._parse_artist({"id": 999, "name": "Oasis "})
+
+        assert result.name == "Oasis"
 
     def test_parse_artist_missing_optional_image(self, mock_provider: QobuzProvider) -> None:
         """Test parsing artist without image."""
@@ -213,6 +237,17 @@ class TestParseAlbum:
         assert result.metadata.copyright == "(c) Test"
         # album type
         assert result.album_type == AlbumType.ALBUM
+
+    async def test_parse_album_sample_rate_is_int(self, mock_provider: QobuzProvider) -> None:
+        """Test a 44.1 kHz album gets an integer sample rate."""
+        album_obj = deepcopy(ALBUM_OBJ)
+        album_obj["maximum_sampling_rate"] = 44.1
+
+        result = await mock_provider._parse_album(album_obj)
+
+        sample_rate = next(iter(result.provider_mappings)).audio_format.sample_rate
+        assert type(sample_rate) is int
+        assert sample_rate == 44100
 
     @pytest.mark.parametrize(
         ("product_type", "expected"),
@@ -319,6 +354,17 @@ class TestParseTrack:
         # image
         assert result.metadata.images is not None
         assert len(result.metadata.images) == 1
+
+    async def test_parse_track_sample_rate_is_int(self, mock_provider: QobuzProvider) -> None:
+        """Test a 44.1 kHz track gets an integer sample rate, as playlist files store it."""
+        track_obj = deepcopy(TRACK_OBJ)
+        track_obj["maximum_sampling_rate"] = 44.1
+
+        result = await mock_provider._parse_track(track_obj)
+
+        sample_rate = next(iter(result.provider_mappings)).audio_format.sample_rate
+        assert type(sample_rate) is int
+        assert sample_rate == 44100
 
     async def test_parse_track_performer_various_artists(
         self, mock_provider: QobuzProvider
@@ -448,6 +494,18 @@ class TestParseTrack:
 
         assert isinstance(result, Track)
         assert len(result.artists) == 0
+
+    async def test_parse_track_hyphenated_performer(self, mock_provider: QobuzProvider) -> None:
+        """Test a hyphenated performer name is kept whole."""
+        track = deepcopy(TRACK_OBJ)
+        track["performers"] = "Jean-Yves Thibaudet, Piano - Test Artist, MainArtist"
+
+        result = await mock_provider._parse_track(track)
+
+        assert result.metadata.performers == {
+            "Jean-Yves Thibaudet, Piano",
+            "Test Artist, MainArtist",
+        }
 
     async def test_parse_track_explicit_flag(self, mock_provider: QobuzProvider) -> None:
         """Test parsing track with parental_warning sets explicit flag."""
@@ -630,21 +688,41 @@ class TestExternalIDLookup:
 
         assert result is None
 
-    async def test_album_by_barcode(self, mock_provider: QobuzProvider) -> None:
-        """A matching album search result is hydrated into a full album."""
-        barcode = "0886445085471"
-        search = AsyncMock(return_value={"albums": {"items": [{"id": 789012, "upc": barcode}]}})
-        album = await mock_provider._parse_album({**deepcopy(ALBUM_OBJ), "upc": barcode})
+    async def test_track_by_isrc_not_found_is_cached(self, cached_provider: QobuzProvider) -> None:
+        """An ISRC Qobuz does not have is searched for once, then answered from the cache."""
+        search = AsyncMock(return_value={"tracks": {"items": []}})
+        cached_provider._get_data = search  # type: ignore[method-assign]
+        lookup = cached_provider.get_track_by_external_id
+
+        assert await lookup("USRC17607839", ExternalID.ISRC) is None
+        await wait_for_cache_writes(cached_provider.mass)
+        assert await lookup("USRC17607839", ExternalID.ISRC) is None
+
+        search.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("external_id", "ean13"),
+        [
+            ("00-88644-50854-71", "0886445085471"),
+            ("886445085471", "0886445085471"),
+            ("5056564293643", "5056564293643"),
+        ],
+        ids=["formatted-gtin14", "upc-a", "ean-13"],
+    )
+    async def test_album_by_barcode(
+        self, mock_provider: QobuzProvider, external_id: str, ean13: str
+    ) -> None:
+        """An album is searched by its 13-digit EAN and the match is hydrated into a full album."""
+        search = AsyncMock(return_value={"albums": {"items": [{"id": 789012, "upc": ean13}]}})
+        album = await mock_provider._parse_album({**deepcopy(ALBUM_OBJ), "upc": ean13})
         mock_provider._get_data = search  # type: ignore[method-assign]
         mock_provider.get_album = AsyncMock(return_value=album)  # type: ignore[method-assign]
 
         lookup: Any = QobuzProvider.get_album_by_external_id.__wrapped__  # type: ignore[attr-defined]
-        result = await lookup(mock_provider, "00-88644-50854-71", ExternalID.BARCODE)
+        result = await lookup(mock_provider, external_id, ExternalID.BARCODE)
 
         assert result is album
-        search.assert_awaited_once_with(
-            "catalog/search", query="886445085471", type="albums", limit=25
-        )
+        search.assert_awaited_once_with("catalog/search", query=ean13, type="albums", limit=25)
         mock_provider.get_album.assert_awaited_once_with("789012")
 
     async def test_album_by_barcode_skips_stale_candidate(
@@ -731,6 +809,20 @@ class TestExternalIDLookup:
 
         assert exc_info.value.__cause__ is error
 
+    async def test_album_by_barcode_not_found_is_cached(
+        self, cached_provider: QobuzProvider
+    ) -> None:
+        """A barcode Qobuz does not have is searched for once, then answered from the cache."""
+        search = AsyncMock(return_value={"albums": {"items": []}})
+        cached_provider._get_data = search  # type: ignore[method-assign]
+        lookup = cached_provider.get_album_by_external_id
+
+        assert await lookup("0886445085471", ExternalID.BARCODE) is None
+        await wait_for_cache_writes(cached_provider.mass)
+        assert await lookup("0886445085471", ExternalID.BARCODE) is None
+
+        search.assert_awaited_once()
+
     @pytest.mark.parametrize(
         ("external_id", "external_id_type"),
         [
@@ -782,3 +874,64 @@ class TestExternalIDLookup:
         assert ProviderFeature.TRACK_BY_EXTERNAL_ID in SUPPORTED_FEATURES
         assert ProviderFeature.ALBUM_BY_EXTERNAL_ID in SUPPORTED_FEATURES
         assert ProviderFeature.ARTIST_BY_EXTERNAL_ID not in SUPPORTED_FEATURES
+
+
+class TestGetAllItems:
+    """Test _get_all_items paging."""
+
+    async def test_capped_pages_return_every_item_once(self, mock_provider: QobuzProvider) -> None:
+        """Test every item is returned exactly once when Qobuz caps the page size."""
+        items = [{"id": idx} for idx in range(5)]
+
+        async def get_data(_endpoint: str, **kwargs: Any) -> dict[str, Any]:
+            offset = kwargs["offset"]
+            return {"tracks": {"items": items[offset : offset + 2], "total": len(items)}}
+
+        mock_provider._get_data = AsyncMock(side_effect=get_data)  # type: ignore[method-assign]
+
+        result = await mock_provider._get_all_items("favorite/getUserFavorites")
+
+        assert result == items
+        assert [c.kwargs["offset"] for c in mock_provider._get_data.await_args_list] == [0, 2, 4]
+
+
+class TestArtistIdGuard:
+    """Test artists whose id is their name are never sent to the API."""
+
+    async def test_get_artist_name_id(self, mock_provider: QobuzProvider) -> None:
+        """Test get_artist raises without a request for a name id."""
+        mock_provider._get_data = AsyncMock()  # type: ignore[method-assign]
+        get_artist: Any = QobuzProvider.get_artist.__wrapped__  # type: ignore[attr-defined]
+
+        with pytest.raises(MediaNotFoundError):
+            await get_artist(mock_provider, "Unknown Artist")
+
+        mock_provider._get_data.assert_not_awaited()
+
+    async def test_get_artist_albums_and_toptracks_name_id(
+        self, mock_provider: QobuzProvider
+    ) -> None:
+        """Test artist albums and top tracks are empty without a request for a name id."""
+        mock_provider._get_data = AsyncMock()  # type: ignore[method-assign]
+        get_albums: Any = QobuzProvider.get_artist_albums.__wrapped__  # type: ignore[attr-defined]
+        get_toptracks: Any = QobuzProvider.get_artist_toptracks.__wrapped__  # type: ignore[attr-defined]
+
+        assert await get_albums(mock_provider, "Unknown Artist") == []
+        assert await get_toptracks(mock_provider, "Unknown Artist") == []
+
+        mock_provider._get_data.assert_not_awaited()
+
+    async def test_library_add_remove_name_id(self, mock_provider: QobuzProvider) -> None:
+        """Test library add and remove skip an artist with a name id."""
+        mock_provider._get_data = AsyncMock()  # type: ignore[method-assign]
+        artist = Artist(
+            item_id="Unknown Artist",
+            provider="qobuz_test",
+            name="Unknown Artist",
+            provider_mappings=set(),
+        )
+
+        assert await mock_provider.library_add(artist) is False
+        assert await mock_provider.library_remove("Unknown Artist", MediaType.ARTIST) is False
+
+        mock_provider._get_data.assert_not_awaited()

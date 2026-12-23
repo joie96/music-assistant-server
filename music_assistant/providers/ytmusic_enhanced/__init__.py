@@ -65,6 +65,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.diagnostics import sanitize_text
 from music_assistant.helpers.util import (
+    get_package_version,
     import_module_in_thread,
     infer_album_type,
     install_package,
@@ -1443,7 +1444,14 @@ class YoutubeMusicEnhancedProvider(RecommendationPayloadMixin, MusicProvider):
         # some packages very frequently. Installing them dynamically prevents
         # us from having to update MA to ensure this provider works.
         for package_name in PACKAGES_TO_INSTALL:
-            await install_package(package_name)
+            try:
+                await install_package(package_name, upgrade=True)
+            except RuntimeError as err:
+                if await get_package_version(package_name.split("[", 1)[0]) is None:
+                    raise
+                self.logger.warning(
+                    "Failed to upgrade %s, using the installed version: %s", package_name, err
+                )
         # verify if the yt_dlp package is usable
         try:
             await import_module_in_thread("yt_dlp")

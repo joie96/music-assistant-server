@@ -13,7 +13,7 @@ library and cache databases, so this runs from `MusicAssistant.start()` once the
 controllers are up - and before the providers load, so the tombstone never gets the chance
 to record an INCOMPATIBLE status.
 
-TODO: remove after 2.11 release
+TODO: remove once direct upgrades from 2.9 and earlier are unsupported
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ async def cleanup_retired_local_audio(mass: MusicAssistant) -> None:
                 used_by,
             )
         else:
-            _remove_local_audio_config(mass, instance_ids, player_ids)
+            await _remove_local_audio_config(mass, instance_ids, player_ids)
     except Exception as err:
         # keeping a config costs a banner, removing it wrongly costs the user their
         # settings. Broad and around the removal too: an escape here would abort the boot.
@@ -104,7 +104,7 @@ def _local_audio_player_ids(mass: MusicAssistant) -> list[str]:
     ]
 
 
-def _remove_local_audio_config(
+async def _remove_local_audio_config(
     mass: MusicAssistant, instance_ids: list[str], player_ids: list[str]
 ) -> None:
     """
@@ -115,8 +115,8 @@ def _remove_local_audio_config(
     :param player_ids: Player ids of the local_audio player configs to remove.
     """
     for player_id in player_ids:
-        # also drops its DSP/queue settings, saved queue and bridged spb_* children
-        mass.players.delete_player_config(player_id)
+        # also drops its DSP/queue settings, saved queue and bridged spb_* protocols
+        await mass.players.remove(player_id)
         # no config names the obsolete wrapper anymore, so nothing else would purge it
         mass.player_queues.purge_saved_queue(_legacy_universal_player_id(player_id))
     for instance_id in instance_ids:
@@ -136,12 +136,17 @@ async def _find_playback_evidence(mass: MusicAssistant, player_ids: list[str]) -
     :param player_ids: The player ids to look for evidence of playback of.
     """
     # playback from before the stubs were promoted is still keyed to the universal
-    # player that wrapped them, which is not the player_id its settings ended up on
+    # player that wrapped them, which is not the player_id its settings ended up on; a
+    # queue with an id of its own has its saved queue moved there at the start
     queue_ids = list(
         dict.fromkeys(
             queue_id
             for player_id in player_ids
-            for queue_id in (player_id, _legacy_universal_player_id(player_id))
+            for queue_id in (
+                player_id,
+                _legacy_universal_player_id(player_id),
+                mass.player_queues.queue_id_for(player_id),
+            )
         )
     )
     if not queue_ids:

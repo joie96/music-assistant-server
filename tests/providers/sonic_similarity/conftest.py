@@ -14,8 +14,8 @@ provides:
 * ``make_track`` / ``make_item_mapping`` — minimal Track/ItemMapping doubles
   used by tests that exercise the seed-selection / resolve paths.
 
-Modeled on the yandex_smarthome / yandex_ynison test fixtures (MagicMock-
-based, no real MusicAssistant instance), not on the heavyweight
+Modeled on the yandex_ynison test fixtures (MagicMock-based, no real
+MusicAssistant instance), not on the heavyweight
 ``tests/conftest.py:mass`` fixture which starts a real MA.
 """
 
@@ -95,7 +95,6 @@ def mock_mass(tmp_path: Path) -> MagicMock:
     mass.streams.audio_analysis.iter_merged_audio_analysis_rows = MagicMock(
         side_effect=_iter_merged
     )
-    mass.streams.audio_analysis.get_coverage = AsyncMock(return_value=None)
     mass.streams.audio_analysis.get_audio_analysis_count = AsyncMock(return_value=0)
     return mass
 

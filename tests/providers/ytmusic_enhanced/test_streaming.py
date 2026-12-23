@@ -72,6 +72,30 @@ async def test_init_and_settings_need_no_credentials(
     cast("MagicMock", provider.mass.http_session.get).assert_not_called()
 
 
+@pytest.mark.parametrize("upgrade_fails", [False, True])
+async def test_install_packages_requests_ytdlp_upgrade(
+    provider: YoutubeMusicEnhancedProvider, upgrade_fails: bool
+) -> None:
+    """Try an upgrade at setup and retain the installed package if PyPI is unavailable."""
+    module = "music_assistant.providers.ytmusic_enhanced"
+    with (
+        patch(f"{module}.install_package", new_callable=AsyncMock) as install_package,
+        patch(f"{module}.get_package_version", new_callable=AsyncMock) as get_package_version,
+        patch(f"{module}.import_module_in_thread", new_callable=AsyncMock) as import_module,
+    ):
+        get_package_version.return_value = "2026.6.9"
+        if upgrade_fails:
+            install_package.side_effect = RuntimeError("PyPI unavailable")
+        await provider._install_packages()
+
+    install_package.assert_awaited_once_with("yt-dlp[default]", upgrade=True)
+    import_module.assert_awaited_once_with("yt_dlp")
+    if upgrade_fails:
+        get_package_version.assert_awaited_once_with("yt-dlp")
+    else:
+        get_package_version.assert_not_awaited()
+
+
 async def test_resolver_uses_anonymous_default_clients(
     provider: YoutubeMusicEnhancedProvider,
 ) -> None:

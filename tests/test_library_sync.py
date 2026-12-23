@@ -136,6 +136,7 @@ async def test_add_item_to_library_sets_in_library_true() -> None:
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     mass.get_provider.return_value = provider_mock
     mass.metadata = AsyncMock()
 
@@ -169,6 +170,7 @@ async def test_add_item_to_library_sets_in_library_even_when_sync_back_disabled(
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     mass.get_provider.return_value = provider_mock
     mass.metadata = AsyncMock()
 
@@ -201,6 +203,7 @@ async def test_add_item_to_library_sets_in_library_even_when_edit_not_supported(
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     mass.get_provider.return_value = provider_mock
     mass.metadata = AsyncMock()
 
@@ -237,11 +240,15 @@ async def test_add_album_imports_tracks_when_enabled() -> None:
     provider_mock.library_sync_album_tracks_enabled.return_value = True
     sentinel = object()
     provider_mock.import_album_tracks = Mock(return_value=sentinel)
+    mass_task = asyncio.get_running_loop().create_future()
+    mass_task.set_result(None)
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     _answer_lookups_with(mass, provider_mock)
     mass.metadata = AsyncMock()
+    mass.create_task.return_value = mass_task
 
     with (
         patch.object(music_ctrl, "get_controller", return_value=ctrl_mock),
@@ -272,6 +279,7 @@ async def test_add_album_does_not_import_tracks_when_disabled() -> None:
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     _answer_lookups_with(mass, provider_mock)
     mass.metadata = AsyncMock()
 
@@ -317,11 +325,15 @@ async def test_add_album_only_imports_tracks_for_added_instance() -> None:
     provider_mock.library_sync_album_tracks_enabled.return_value = True
     sentinel = object()
     provider_mock.import_album_tracks = Mock(return_value=sentinel)
+    mass_task = asyncio.get_running_loop().create_future()
+    mass_task.set_result(None)
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
+    music_ctrl.genres = AsyncMock()
     _answer_lookups_with(mass, provider_mock)
     mass.metadata = AsyncMock()
+    mass.create_task.return_value = mass_task
 
     with (
         patch.object(music_ctrl, "get_controller", return_value=ctrl_mock),
@@ -360,6 +372,7 @@ async def test_refresh_item_preserves_in_library_state() -> None:
     # use TRACK media_type for the returned library_item to skip album-tracks branch
     returned_item = Mock()
     returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
 
     ctrl_mock = AsyncMock()
     ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
@@ -369,6 +382,7 @@ async def test_refresh_item_preserves_in_library_state() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -403,6 +417,7 @@ async def test_refresh_item_preserves_in_library_false() -> None:
 
     returned_item = Mock()
     returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
 
     ctrl_mock = AsyncMock()
     ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
@@ -412,6 +427,7 @@ async def test_refresh_item_preserves_in_library_false() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -446,6 +462,7 @@ async def test_refresh_item_respects_provider_set_in_library() -> None:
 
     returned_item = Mock()
     returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
 
     ctrl_mock = AsyncMock()
     ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
@@ -455,6 +472,7 @@ async def test_refresh_item_respects_provider_set_in_library() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -486,6 +504,7 @@ async def test_refresh_item_non_library_item_skips_update() -> None:
 
     mass = Mock()
     mass.get_provider.return_value = Mock()
+    mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -495,6 +514,68 @@ async def test_refresh_item_non_library_item_skips_update() -> None:
 
     assert result is fresh_item
     ctrl_mock.update_item_in_library.assert_not_called()
+
+
+async def test_refresh_item_fetches_the_item_once_from_its_provider() -> None:
+    """Refreshing a library item whose provider answers asks that provider only once."""
+    mapping = create_provider_mapping(provider_instance="spotify_1", item_id="abc")
+    library_item = create_mock_album(item_id="1", provider="library", provider_mappings=[mapping])
+    fresh_item = create_mock_album(item_id="abc", provider="spotify_1", provider_mappings=[mapping])
+
+    # use TRACK media_type for the returned library_item to skip album-tracks branch
+    returned_item = Mock()
+    returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
+
+    ctrl_mock = AsyncMock()
+    ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
+    ctrl_mock.update_item_in_library = AsyncMock(return_value=returned_item)
+
+    mass = Mock()
+    mass.get_provider.return_value = Mock(instance_id="spotify_1")
+    mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
+
+    music_ctrl = MusicController.__new__(MusicController)
+    music_ctrl.mass = mass
+
+    with patch.object(music_ctrl, "get_controller", return_value=ctrl_mock):
+        await music_ctrl.refresh_item(library_item)
+
+    ctrl_mock.get_provider_item.assert_awaited_once_with("abc", "spotify_1", force_refresh=True)
+    ctrl_mock.update_item_in_library.assert_awaited_once_with("1", fresh_item, overwrite=True)
+
+
+@pytest.mark.parametrize(
+    ("media_type", "cleared"), [(MediaType.TRACK, True), (MediaType.ALBUM, False)]
+)
+async def test_refresh_item_clears_the_measured_loudness_of_a_track(
+    media_type: MediaType, cleared: bool
+) -> None:
+    """Refreshing a track clears its measured loudness, refreshing an album does not."""
+    mapping = create_provider_mapping(provider_instance="spotify_1", item_id="abc")
+    item = create_mock_album(item_id="abc", provider="spotify", provider_mappings=[mapping])
+    item.media_type = media_type
+
+    ctrl_mock = AsyncMock()
+    ctrl_mock.get_provider_item = AsyncMock(return_value=item)
+
+    mass = Mock()
+    mass.get_provider.return_value = Mock()
+    mass.cache.delete = AsyncMock()
+    mass.streams.audio_analysis.delete_measured_loudness = AsyncMock()
+
+    music_ctrl = MusicController.__new__(MusicController)
+    music_ctrl.mass = mass
+
+    with patch.object(music_ctrl, "get_controller", return_value=ctrl_mock):
+        await music_ctrl.refresh_item(item)
+
+    delete = mass.streams.audio_analysis.delete_measured_loudness
+    if cleared:
+        delete.assert_awaited_once_with(item.provider_mappings)
+    else:
+        delete.assert_not_awaited()
 
 
 # --- Group 3: Sync deletions ---
@@ -1234,6 +1315,9 @@ async def test_select_provider_id_prefers_highest_priority_mapping(reverse: bool
     """The subscribed non-streaming source wins over a mapping added by provider matching."""
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = Mock()
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {"spotify_1": Mock(type=ProviderType.MUSIC), "gpodder_1": Mock(type=ProviderType.MUSIC)}
+    )
     ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
 
     mappings = [
@@ -1268,6 +1352,9 @@ def test_select_provider_id_breaks_priority_ties_deterministically(reverse: bool
     """Mappings of equal priority resolve to the same mapping regardless of order."""
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = Mock()
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {"tidal_1": Mock(type=ProviderType.MUSIC), "spotify_1": Mock(type=ProviderType.MUSIC)}
+    )
     ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
 
     mappings = [
@@ -1367,6 +1454,7 @@ def _create_event_capture_controller(
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = mass
     ctrl._db_add_lock = asyncio.Lock()
+    ctrl._get_library_item_by_own_mapping = AsyncMock(return_value=None)
     ctrl._get_library_item_by_match = AsyncMock(return_value=None)
     ctrl._add_library_item = AsyncMock(return_value=1)
     ctrl._update_library_item = AsyncMock()
@@ -1436,41 +1524,52 @@ async def test_provider_sync_suppresses_per_item_events() -> None:
     assert events == [EventType.MUSIC_SYNC_COMPLETED, EventType.MEDIA_ITEM_ADDED]
 
 
-async def test_concurrent_add_rechecks_match_inside_lock() -> None:
-    """Concurrent adds create one row and update it with the second provider item."""
+async def test_concurrent_add_matches_inside_lock_once_the_first_add_finished() -> None:
+    """Concurrent adds create one row; the second matches it after the first add, then updates it."""
     library_item = create_mock_album(provider="library")
     library_item.uri = "library://album/1"
     ctrl, _mass = _create_event_capture_controller(library_item, [])
-    both_initial_checks_complete = asyncio.Event()
-    initial_checks = 0
+    second_album = create_mock_album(provider="qobuz")
+    first_add_started = asyncio.Event()
+    finish_first_add = asyncio.Event()
+    second_looked_up = asyncio.Event()
     library_id: int | None = None
+    adding = False
+    matched_while_adding = False
 
-    async def get_match(_item: Mock) -> int | None:
-        nonlocal initial_checks
-        if library_id is not None:
-            return library_id
-        initial_checks += 1
-        if initial_checks <= 2:
-            if initial_checks == 2:
-                both_initial_checks_complete.set()
-            await both_initial_checks_complete.wait()
-            return None
+    async def get_own_mapping(item: Mock) -> None:
+        if item is second_album:
+            second_looked_up.set()
+
+    async def get_match(item: Mock) -> int | None:
+        nonlocal matched_while_adding
+        if item is second_album:
+            matched_while_adding |= adding
+            second_looked_up.set()
         return library_id
 
     async def add_item(_item: Mock) -> int:
-        nonlocal library_id
+        nonlocal adding, library_id
+        adding = True
+        # the row is in the library before the add has stored all of the item
         library_id = 1
+        first_add_started.set()
+        await finish_first_add.wait()
+        adding = False
         return library_id
 
+    ctrl._get_library_item_by_own_mapping.side_effect = get_own_mapping
     ctrl._get_library_item_by_match.side_effect = get_match
     ctrl._add_library_item.side_effect = add_item
 
-    results = await asyncio.gather(
-        ctrl.add_item_to_library(create_mock_album(provider="spotify")),
-        ctrl.add_item_to_library(create_mock_album(provider="qobuz")),
-    )
+    first = asyncio.create_task(ctrl.add_item_to_library(create_mock_album(provider="spotify")))
+    await first_add_started.wait()
+    second = asyncio.create_task(ctrl.add_item_to_library(second_album))
+    await second_looked_up.wait()
+    finish_first_add.set()
+    results = await asyncio.gather(first, second)
 
-    assert len(results) == 2
+    assert not matched_while_adding
     assert all(result is library_item for result in results)
     ctrl._add_library_item.assert_awaited_once()
     ctrl._update_library_item.assert_awaited_once()
@@ -1506,3 +1605,29 @@ def test_select_provider_id_never_substitutes_another_account_of_the_same_servic
         pytest.raises(MediaNotFoundError),
     ):
         ctrl._select_provider_id(item)
+
+
+def test_select_provider_id_skips_a_down_account_for_an_unrestricted_user() -> None:
+    """Without a source filter the first mapping with a loaded instance serves, not a down one."""
+    ctrl = Mock(spec=MediaControllerBase)
+    ctrl.mass = Mock()
+    down = Mock(type=ProviderType.MUSIC)
+    ctrl.mass.get_provider = _mock_provider_lookup(
+        {"spotify_1": down, "spotify_2": Mock(type=ProviderType.MUSIC)}
+    )
+    down.available = False
+    ctrl._select_provider_id = MediaControllerBase._select_provider_id.__get__(ctrl)
+    item = create_mock_album(
+        provider_mappings=[
+            create_provider_mapping(
+                provider_instance=instance, provider_domain="spotify", item_id=f"{instance}_item"
+            )
+            for instance in ("spotify_1", "spotify_2")
+        ]
+    )
+
+    with patch("music_assistant.controllers.music.media.base.get_current_user", return_value=None):
+        assert ctrl._select_provider_id(item) == ("spotify_2", "spotify_2_item")
+        ctrl.mass.get_provider = _mock_provider_lookup({})
+        with pytest.raises(MediaNotFoundError):
+            ctrl._select_provider_id(item)

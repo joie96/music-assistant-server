@@ -16,12 +16,16 @@ import sqlite3
 from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import MusicAssistantError, ProviderUnavailableError
 from music_assistant_models.helpers import create_safe_string
+from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import (
+    CONF_PROVIDERS,
+    DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
     DB_TABLE_ARTISTS,
     DB_TABLE_AUDIO_ANALYSIS,
@@ -50,15 +54,18 @@ from music_assistant.controllers.music.constants import (
     AUDIO_ANALYSIS_MOVE_BATCH_SIZE,
     AUDIO_ANALYSIS_PACK_BATCH_SIZE,
     AUDIO_ANALYSIS_PACK_PROGRESS_ROWS,
+    DB_FREE_SPACE_MARGIN,
     DB_SCHEMA_VERSION,
 )
 from music_assistant.controllers.music.favorites import PENDING_USER_ID
+from music_assistant.controllers.music.helpers import genre_lookup_table
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.controllers.streams.audio_analysis_codec import encode
 from music_assistant.controllers.streams.audio_analysis_database import create_analysis_tables
 from music_assistant.controllers.streams.constants import AA_DB_FILENAME
 from music_assistant.helpers.json import json_dumps, json_loads, serialize_to_json
 from music_assistant.helpers.lyrics import normalize_lrc_lyrics
+from music_assistant.helpers.util import get_free_space
 from music_assistant.models.audio_analysis import AudioAnalysisData
 
 if TYPE_CHECKING:
@@ -256,7 +263,7 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
                 f"CREATE UNIQUE INDEX {DB_TABLE_LEGACY_PLAYLOG}_unique_idx "
                 f"ON {DB_TABLE_LEGACY_PLAYLOG}(item_id,provider,media_type,userid)"
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
             # If we can't create the index due to duplicate entries, log and continue
             logger.warning("Could not create unique index on playlog: %s", err)
 
@@ -492,32 +499,26 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
                 )
         await db.commit()
 
-        # 2d: Build CTE with (raw_name, genre_id) and do one INSERT per
+        # 2d: Build a lookup with (raw_name, genre_id) and do one INSERT per
         # media type using json_each to map media items directly to genres.
         # One raw_name can map to multiple genre_ids (n:n).
         if raw_name_to_genres:
-            cte_values = ", ".join(
-                f"(LOWER('{name.replace(chr(39), chr(39) + chr(39))}'), {gid})"
-                for name, gids in raw_name_to_genres.items()
-                for gid in gids
-            )
-            cte = f"WITH genre_lookup(raw_name, genre_id) AS (VALUES {cte_values})"
-
-            for table, media_type in media_tables:
-                full_query = (
-                    f"{cte} INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
-                    f"(genre_id, media_id, media_type, alias) "
-                    f"SELECT gl.genre_id, {table}.item_id, "
-                    f"'{media_type.value}', TRIM(g.value) "
-                    f"FROM {table}, "
-                    f"json_each(json_extract({table}.metadata, '$.genres')) AS g "
-                    f"JOIN genre_lookup gl ON gl.raw_name = LOWER(TRIM(g.value)) "
-                    f"WHERE json_extract({table}.metadata, '$.genres') IS NOT NULL "
-                    f"AND json_extract({table}.metadata, '$.genres') != '[]'"
-                )
-                logger.debug("Genre migration - %s query:\n%s", media_type.value, full_query)
-                await db.execute(full_query)
-                await db.commit()
+            async with genre_lookup_table(database, raw_name_to_genres) as genre_lookup:
+                for table, media_type in media_tables:
+                    full_query = (
+                        f"INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
+                        f"(genre_id, media_id, media_type, alias) "
+                        f"SELECT gl.genre_id, {table}.item_id, "
+                        f"'{media_type.value}', TRIM(g.value) "
+                        f"FROM {table}, "
+                        f"json_each(json_extract({table}.metadata, '$.genres')) AS g "
+                        f"JOIN {genre_lookup} gl ON gl.raw_name = LOWER(TRIM(g.value)) "
+                        f"WHERE json_extract({table}.metadata, '$.genres') IS NOT NULL "
+                        f"AND json_extract({table}.metadata, '$.genres') != '[]'"
+                    )
+                    logger.debug("Genre migration - %s query:\n%s", media_type.value, full_query)
+                    await db.execute(full_query)
+                    await db.commit()
 
     if prev_version <= 29:
         # Smart fades analyses were previously computed on silence-stripped audio,
@@ -1313,9 +1314,9 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
                 "WHERE CASE WHEN json_valid(image) THEN json_extract(image, '$.path') END = ''"
             )
 
-    if prev_version <= 63:
-        # audio analysis moved out of library.db into a database file of its own
-        await _move_audio_analysis_out(mass, database, logger)
+    # audio analysis lives in a database file of its own; not version gated so a move
+    # that earlier ran out of disk space is retried
+    await move_legacy_audio_analysis(mass, database, logger)
 
     if prev_version <= 64:
         # the default classical genre carried aliases of genres that are not classical
@@ -1334,7 +1335,7 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         await database.commit()
         try:
             await mass.music.genres.restore_default_genres(full_restore=False)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
             logger.warning("Could not seed default podcast/audiobook genres: %s", err)
 
     if prev_version <= 65:
@@ -1376,6 +1377,105 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
                 f"ALTER TABLE {DB_TABLE_LEGACY_PLAYLOG} RENAME TO {DB_TABLE_MEDIA_PROGRESS}"
             )
 
+    if prev_version <= 66:
+        # add is_endless to radios; every existing row is an endless stream or feed,
+        # so the default is right
+        try:
+            await database.execute(
+                f"ALTER TABLE {DB_TABLE_RADIOS} ADD COLUMN is_endless BOOLEAN DEFAULT 1 NOT NULL"
+            )
+        except Exception as err:
+            # create_tables makes a missing radios table with the column already in place
+            if "duplicate column" not in str(err) and "no such table" not in str(err):
+                raise
+
+    if prev_version <= 67:
+        # audiobookshelf image urls carried its api token, which must not reach clients
+        await _drop_audiobookshelf_image_tokens(database)
+
+    if prev_version <= 68:
+        # more classical genre aliases that are not classical music move to the genre they
+        # belong to, and the words for classical and chamber music in other languages join
+        await _move_more_classical_genre_aliases(database, logger)
+
+    if prev_version <= 69:
+        # Apple Music radio stations are dynamic radios instead of dynamic playlists.
+        await _move_apple_music_stations_to_radios(database)
+
+    if prev_version <= 70:
+        if await database.get_row(
+            "sqlite_master", {"type": "table", "name": DB_TABLE_PLAY_HISTORY}
+        ):
+            columns = {
+                row["name"]
+                for row in await database.get_rows_from_query(
+                    f"PRAGMA table_info({DB_TABLE_PLAY_HISTORY})", limit=0
+                )
+            }
+            required_columns = {"userid", "timestamp", "media_type", "provider", "item_id"}
+            if required_columns <= columns:
+                for index_name in (
+                    f"{DB_TABLE_PLAY_HISTORY}_user_timestamp_idx",
+                    f"{DB_TABLE_PLAY_HISTORY}_user_media_timestamp_idx",
+                ):
+                    await database.execute(f"DROP INDEX IF EXISTS {index_name}")
+                await database.execute(
+                    f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAY_HISTORY}_user_timestamp_cov_idx "
+                    f"ON {DB_TABLE_PLAY_HISTORY}(userid,timestamp,media_type,provider,item_id)"
+                )
+
+    if prev_version <= 71:
+        # opensubsonic stored artist/album info image urls of external sites as its own
+        # images; the provider no longer passes those through when resolving an image
+        await _drop_opensubsonic_external_images(database)
+
+    if prev_version <= 72:
+        # The old name referred to either name COLLATE NOCASE or search_name;
+        # startup now creates search_name_idx, so neither old definition is needed.
+        for table in MEDIA_ITEM_DB_TABLES:
+            await database.execute(f"DROP INDEX IF EXISTS {table}_name_nocase_idx")
+
+    if prev_version <= 73:
+        # the podcast of an episode, so the cleanup keeps the progress of library podcasts;
+        # existing rows get it from the next report of their provider
+        try:
+            await database.execute(
+                f"ALTER TABLE {DB_TABLE_MEDIA_PROGRESS} ADD COLUMN podcast_item_id TEXT"
+            )
+        except Exception as err:
+            # create_tables makes a missing table with the column already in place
+            if "duplicate column" not in str(err) and "no such table" not in str(err):
+                raise
+
+    if prev_version <= 74:
+        # optional disc title per album track
+        try:
+            await database.execute(
+                f"ALTER TABLE {DB_TABLE_ALBUM_TRACKS} ADD COLUMN disc_subtitle TEXT"
+            )
+        except Exception as err:
+            # create_tables makes a missing table with the column already in place
+            if "duplicate column" not in str(err) and "no such table" not in str(err):
+                raise
+        # sync skips files with an unchanged checksum, so clear it for the file tracks on
+        # multi-disc albums to have the next sync re-read their disc subtitles; on failure
+        # they only pick it up when the file changes, which is no reason to reset the library
+        try:
+            await database.execute(
+                f"UPDATE {DB_TABLE_PROVIDER_MAPPINGS} SET details = NULL "
+                "WHERE media_type = 'track' AND provider_domain IN ("
+                "'filesystem_local', 'filesystem_smb', 'filesystem_nfs', 'webdav', "
+                "'filesystem_google_drive', 'filesystem_onedrive', 'filesystem_yandex_disk') "
+                f"AND item_id IN (SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN "
+                f"(SELECT album_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE disc_number > 1))"
+            )
+        except sqlite3.Error as err:
+            logger.warning("Could not reset the checksums of multi-disc album files: %s", err)
+
+    if prev_version <= 75:
+        # Spotify lists its tracks and albums as lossless when it plays them losslessly
+        await _store_lossless_spotify_audio_format(mass, database, logger)
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
@@ -1400,8 +1500,38 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
     # save changes
     await database.commit()
 
-    # always clear the cache after a db migration
-    await mass.cache.clear()
+
+async def move_legacy_audio_analysis(
+    mass: MusicAssistant, database: DatabaseConnection, logger: logging.Logger
+) -> None:
+    """
+    Move audio analysis rows still in library.db into audio_analysis.db if the disk has room.
+
+    Never raises: rows that cannot be moved stay in library.db for a next attempt.
+
+    :param mass: The MusicAssistant instance, for the storage path.
+    :param database: The music library connection.
+    :param logger: Logger to report progress on.
+    """
+    if not (tables := await _legacy_audio_analysis_tables(database)):
+        return
+    try:
+        needed_gb = (await _tables_size(database, tables) + DB_FREE_SPACE_MARGIN) / (1 << 30)
+    except sqlite3.Error as err:
+        logger.warning(
+            "Could not size the audio analysis in library.db (%s); retrying on the next start", err
+        )
+        return
+    free_gb = await get_free_space(mass.storage_path)
+    if free_gb < needed_gb:
+        logger.warning(
+            "Not enough disk space to move audio analysis out of library.db "
+            "(%.1f GB needed, %.1f GB free); retrying on the next start",
+            needed_gb,
+            free_gb,
+        )
+        return
+    await _move_audio_analysis_out(mass, database, logger)
 
 
 async def _move_classical_genre_aliases(
@@ -1460,6 +1590,80 @@ async def _move_classical_genre_aliases(
         "K-Pop",
         "Soundtracks and Musicals",
     )
+    await _change_classical_genre_aliases(database, logger, moved_aliases, dropped_aliases)
+
+
+async def _move_more_classical_genre_aliases(
+    database: DatabaseConnection, logger: logging.Logger
+) -> None:
+    """
+    Move more misplaced aliases out of the default music classical genre.
+
+    Also adds the words for classical and chamber music in other languages.
+
+    :param database: The library database connection.
+    :param logger: The logger to report progress on.
+    """
+    # frozen copy of the genre_mapping.json change: target translation_key -> moved aliases
+    moved_aliases: dict[str, tuple[str, ...]] = {
+        "soundtrack": ("Cinematic Classical",),
+        "new_age": ("Post-Classical", "Solo Piano"),
+    }
+    # not classical music, or already owned by another default genre
+    dropped_aliases = (
+        "Duets",
+        "March",
+        "Modern Classical",
+        "Quartets",
+        "Quintets",
+        "Secular Vocal Music",
+        "Third Stream",
+        "Trios",
+        "Vocal Music",
+        "Vocal Music (Secular and Sacred)",
+    )
+    added_aliases = (
+        "Kamermuziek",
+        "Kammermusik",
+        "Kammermusikk",
+        "Klassiek",
+        "Klassik",
+        "Klassisk",
+        "Klassisk Musik",
+        "Klassische Musik",
+        "Musica Classica",
+        "Musica da Camera",
+        "Musique Classique",
+        "Musique de Chambre",  # codespell:ignore chambre
+        "Muzyka Kameralna",
+        "Muzyka Klasyczna",
+        "Música Clásica",
+        "Música de Cámara",
+    )
+    await _change_classical_genre_aliases(
+        database, logger, moved_aliases, dropped_aliases, added_aliases
+    )
+
+
+async def _change_classical_genre_aliases(
+    database: DatabaseConnection,
+    logger: logging.Logger,
+    moved_aliases: dict[str, tuple[str, ...]],
+    dropped_aliases: tuple[str, ...],
+    added_aliases: tuple[str, ...] = (),
+) -> None:
+    """
+    Change the aliases of the default music classical genre.
+
+    Mappings created through a removed alias are dropped, so the next genre scan maps
+    those items again.
+
+    :param database: The library database connection.
+    :param logger: The logger to report progress on.
+    :param moved_aliases: Aliases to move to another default genre, by its translation_key.
+    :param dropped_aliases: Aliases to remove from the classical genre only.
+    :param added_aliases: Aliases to add to the classical genre.
+    """
     removed_norms = {
         create_safe_string(alias, True, True)
         for alias in (*dropped_aliases, *(a for x in moved_aliases.values() for a in x))
@@ -1500,13 +1704,23 @@ async def _move_classical_genre_aliases(
             removed = [
                 x for x in aliases or [] if create_safe_string(x, True, True) in removed_norms
             ]
-            if aliases and removed:
+            kept = [x for x in aliases or [] if x not in removed]
+            kept_norms = {create_safe_string(x, True, True) for x in kept}
+            added = [
+                x for x in added_aliases if create_safe_string(x, True, True) not in kept_norms
+            ]
+            if aliases is not None and (removed or added):
                 await database.update(
                     DB_TABLE_GENRES,
                     {"item_id": row["item_id"]},
-                    {"genre_aliases": serialize_to_json([x for x in aliases if x not in removed])},
+                    {"genre_aliases": serialize_to_json([*kept, *added])},
                 )
-                logger.info("Removed %d misplaced alias(es) from the classical genre", len(removed))
+                if removed:
+                    logger.info(
+                        "Removed %d misplaced alias(es) from the classical genre", len(removed)
+                    )
+                if added:
+                    logger.info("Added %d alias(es) to the classical genre", len(added))
             # mappings are cleaned up even when the alias list was already clean, as an
             # earlier alias edit can have left them behind
             if has_mapping_table:
@@ -1569,16 +1783,7 @@ async def _move_audio_analysis_out(
     :param database: The music library connection.
     :param logger: Logger to report progress on.
     """
-    tables = [
-        table
-        for table in (DB_TABLE_AUDIO_ANALYSIS, DB_TABLE_AUDIO_ANALYSIS_FAILURES)
-        if await database.get_rows_from_query(
-            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = :name",
-            {"name": table},
-            limit=1,
-        )
-    ]
-    if not tables:
+    if not (tables := await _legacy_audio_analysis_tables(database)):
         return
     db_path = os.path.join(mass.storage_path, AA_DB_FILENAME)
     try:
@@ -1588,7 +1793,7 @@ async def _move_audio_analysis_out(
             f"ATTACH DATABASE :path AS {_AUDIO_ANALYSIS_SCHEMA}", {"path": db_path}
         )
     # a failed library migration resets library.db, so nothing here may raise
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.error(
             "Could not open %s (%s); audio analysis stays in library.db", AA_DB_FILENAME, err
         )
@@ -1602,7 +1807,7 @@ async def _move_audio_analysis_out(
             await _move_audio_analysis_table(
                 database, logger, DB_TABLE_AUDIO_ANALYSIS_FAILURES, _FAILURE_COLUMNS
             )
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.error(
             "Could not move audio analysis to %s (%s); the remaining rows stay in library.db",
             AA_DB_FILENAME,
@@ -1612,6 +1817,37 @@ async def _move_audio_analysis_out(
         with suppress(sqlite3.Error):
             await database.commit()
             await database.execute(f"DETACH DATABASE {_AUDIO_ANALYSIS_SCHEMA}")
+
+
+async def _legacy_audio_analysis_tables(database: DatabaseConnection) -> list[str]:
+    """Return the audio analysis tables still present in library.db."""
+    return [
+        table
+        for table in (DB_TABLE_AUDIO_ANALYSIS, DB_TABLE_AUDIO_ANALYSIS_FAILURES)
+        if await database.get_rows_from_query(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = :name",
+            {"name": table},
+            limit=1,
+        )
+    ]
+
+
+async def _tables_size(database: DatabaseConnection, tables: list[str]) -> int:
+    """Return the bytes the given library.db tables and their indexes occupy."""
+    names = ", ".join(f"'{table}'" for table in tables)
+    try:
+        rows = await database.get_rows_from_query(
+            "SELECT SUM(pgsize) AS size FROM dbstat WHERE name IN "
+            f"(SELECT name FROM main.sqlite_master WHERE tbl_name IN ({names}))",
+            limit=1,
+        )
+    except sqlite3.OperationalError:
+        # sqlite built without dbstat: the whole file is an upper bound
+        rows = await database.get_rows_from_query(
+            "SELECT page_count * page_size AS size FROM pragma_page_count(), pragma_page_size()",
+            limit=1,
+        )
+    return int(rows[0]["size"] or 0)
 
 
 async def _pack_audio_analysis_table(database: DatabaseConnection, logger: logging.Logger) -> None:
@@ -1798,3 +2034,256 @@ def _pack_audio_analysis_rows(
             }
         )
     return packed, unreadable_ids
+
+
+async def _drop_audiobookshelf_image_tokens(database: DatabaseConnection) -> None:
+    """Drop the api token from the stored urls of audiobookshelf images."""
+    for table in (
+        DB_TABLE_ARTISTS,
+        DB_TABLE_AUDIOBOOKS,
+        DB_TABLE_PODCASTS,
+        DB_TABLE_MEDIA_PROGRESS,
+        DB_TABLE_PLAY_HISTORY,
+    ):
+        columns = {
+            x["name"]
+            for x in await database.get_rows_from_query(f"PRAGMA table_info({table})", limit=0)
+        }
+        # media items keep a list of images in their metadata, played items a single image
+        if "metadata" in columns:
+            id_column, column = "item_id", "metadata"
+        elif "image" in columns:
+            id_column, column = "id", "image"
+        else:
+            continue
+        for db_row in await database.get_rows_from_query(
+            f"SELECT {id_column}, {column} FROM {table} WHERE {column} LIKE '%token=%'", limit=0
+        ):
+            try:
+                value = json_loads(db_row[column])
+            except ValueError:
+                continue
+            if not isinstance(value, dict):
+                continue
+            images = value.get("images") if column == "metadata" else [value]
+            changed = False
+            for image in images if isinstance(images, list) else []:
+                if not (
+                    isinstance(image, dict)
+                    and str(image.get("provider")).startswith("audiobookshelf")
+                    and isinstance(path := image.get("path"), str)
+                ):
+                    continue
+                url = urlsplit(path)
+                query = parse_qsl(url.query, keep_blank_values=True)
+                kept = [(key, val) for key, val in query if key != "token"]
+                if len(kept) == len(query):
+                    continue
+                image["path"] = urlunsplit(url._replace(query=urlencode(kept)))
+                changed = True
+            if changed:
+                await database.update(
+                    table, {id_column: db_row[id_column]}, {column: serialize_to_json(value)}
+                )
+
+
+async def _drop_opensubsonic_external_images(database: DatabaseConnection) -> None:
+    """Drop the remotely accessible images of opensubsonic artists and albums."""
+
+    def _is_external(image: Any) -> bool:
+        return (
+            isinstance(image, dict)
+            and str(image.get("provider")).startswith("opensubsonic")
+            and image.get("remotely_accessible") is True
+        )
+
+    for table in (
+        DB_TABLE_ARTISTS,
+        DB_TABLE_ALBUMS,
+        DB_TABLE_MEDIA_PROGRESS,
+        DB_TABLE_PLAY_HISTORY,
+    ):
+        columns = await _table_columns(database, table)
+        # media items keep a list of images in their metadata, played items a single image
+        if "metadata" in columns:
+            id_column, column = "item_id", "metadata"
+        elif "image" in columns:
+            id_column, column = "id", "image"
+        else:
+            continue
+        for db_row in await database.get_rows_from_query(
+            f"SELECT {id_column}, {column} FROM {table} WHERE {column} LIKE '%opensubsonic%'",
+            limit=0,
+        ):
+            try:
+                value = json_loads(db_row[column])
+            except ValueError:
+                continue
+            if column == "image":
+                if _is_external(value):
+                    await database.update(table, {id_column: db_row[id_column]}, {column: None})
+                continue
+            images = value.get("images") if isinstance(value, dict) else None
+            if not isinstance(images, list):
+                continue
+            kept_images = [x for x in images if not _is_external(x)]
+            if len(kept_images) == len(images):
+                continue
+            value["images"] = kept_images
+            await database.update(
+                table, {id_column: db_row[id_column]}, {column: serialize_to_json(value)}
+            )
+
+
+async def _move_apple_music_stations_to_radios(database: DatabaseConnection) -> None:
+    """Move the library playlists and plays of Apple Music radio stations to radios."""
+    copied_columns = (
+        "name",
+        "sort_name",
+        "metadata",
+        "play_count",
+        "last_played",
+        "timestamp_added",
+        "timestamp_modified",
+        "search_name",
+        "search_sort_name",
+    )
+    if (
+        {"media_type", "item_id", "provider_domain", "provider_item_id"}
+        <= await _table_columns(database, DB_TABLE_PROVIDER_MAPPINGS)
+        and set(copied_columns) <= await _table_columns(database, DB_TABLE_PLAYLISTS)
+        and {*copied_columns, "is_dynamic", "is_endless"}
+        <= await _table_columns(database, DB_TABLE_RADIOS)
+    ):
+        # (table, id column, scope) of every row that refers to a library item by its id
+        references = [
+            (table, id_column, scope)
+            for table, id_column, scope in (
+                (DB_TABLE_PROVIDER_MAPPINGS, "item_id", ""),
+                (DB_TABLE_FAVORITES, "item_id", ""),
+                (DB_TABLE_EXTERNAL_ID_LOOKUP, "item_id", ""),
+                (DB_TABLE_GENRE_MEDIA_ITEM_MAPPING, "media_id", ""),
+                (DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION, "media_id", ""),
+                (DB_TABLE_MEDIA_PROGRESS, "item_id", " AND provider = 'library'"),
+                (DB_TABLE_PLAY_HISTORY, "item_id", " AND provider = 'library'"),
+            )
+            if {"media_type", id_column, *(("provider",) if scope else ())}
+            <= await _table_columns(database, table)
+        ]
+        for row in await database.get_rows_from_query(
+            f"SELECT DISTINCT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'playlist' AND provider_domain = 'apple_music' "
+            "AND provider_item_id GLOB 'ra.*'",
+            limit=0,
+        ):
+            playlist = await database.get_row(DB_TABLE_PLAYLISTS, {"item_id": row["item_id"]})
+            if playlist is None:
+                continue
+            values = {column: playlist[column] for column in copied_columns}
+            values["metadata"] = _station_radio_metadata(values["metadata"])
+            radio_id = await database.insert(
+                DB_TABLE_RADIOS,
+                {
+                    **{key: value for key, value in values.items() if value is not None},
+                    "is_dynamic": True,
+                    "is_endless": True,
+                },
+            )
+            for table, id_column, scope in references:
+                where = f"media_type = 'playlist' AND {id_column} = :old_id{scope}"
+                params = {"old_id": row["item_id"], "new_id": radio_id}
+                await database.execute(
+                    f"UPDATE OR IGNORE {table} SET media_type = 'radio', {id_column} = :new_id "
+                    f"WHERE {where}",
+                    params,
+                )
+                await database.execute(f"DELETE FROM {table} WHERE {where}", params)
+            await database.delete(DB_TABLE_PLAYLISTS, {"item_id": row["item_id"]})
+    # plays of a station outside the library are keyed by the station id
+    for table in (DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PLAY_HISTORY):
+        columns = await _table_columns(database, table)
+        if not {"media_type", "item_id", "provider"} <= columns:
+            continue
+        where = (
+            "media_type = 'playlist' AND item_id GLOB 'ra.*' "
+            "AND (provider = 'apple_music' OR provider GLOB 'apple_music--*')"
+        )
+        await database.execute(f"UPDATE OR IGNORE {table} SET media_type = 'radio' WHERE {where}")
+        await database.execute(f"DELETE FROM {table} WHERE {where}")
+        if "image" in columns:
+            await database.execute(
+                f"UPDATE {table} SET image = REPLACE(image, "
+                '\'"path":"playlist/ra.\', \'"path":"radio/ra.\') '
+                "WHERE media_type = 'radio' AND image GLOB '*\"path\":\"playlist/ra.*'"
+            )
+
+
+def _station_radio_metadata(metadata: Any) -> Any:
+    """Return station playlist metadata with its artwork tokens turned into radio tokens."""
+    try:
+        value = json_loads(metadata)
+    except ValueError:
+        return metadata
+    images = value.get("images") if isinstance(value, dict) else None
+    changed = False
+    for image in images if isinstance(images, list) else []:
+        if (
+            isinstance(image, dict)
+            and not image.get("remotely_accessible")
+            and isinstance(path := image.get("path"), str)
+            and path.startswith("playlist/ra.")
+        ):
+            image["path"] = f"radio/{path.removeprefix('playlist/')}"
+            changed = True
+    return serialize_to_json(value) if changed else metadata
+
+
+async def _table_columns(database: DatabaseConnection, table: str) -> set[str]:
+    """Return the column names of a table, empty when the table does not exist."""
+    return {
+        x["name"]
+        for x in await database.get_rows_from_query(f"PRAGMA table_info({table})", limit=0)
+    }
+
+
+async def _store_lossless_spotify_audio_format(
+    mass: MusicAssistant, database: DatabaseConnection, logger: logging.Logger
+) -> None:
+    """
+    Store the lossless format on the track and album mappings of lossless Spotify instances.
+
+    Never raises: the stored formats only steer source selection, never worth a library reset.
+    """
+    try:
+        # the instances that play through soloist at the lossless quality (its default)
+        instance_ids = [
+            instance_id
+            for instance_id, raw_conf in (mass.config.get(CONF_PROVIDERS) or {}).items()
+            if raw_conf.get("domain") == "spotify"
+            and mass.config.get_provider_setup_value(instance_id, "playback_backend") == "soloist"
+            and (
+                mass.config.get_raw_provider_config_value(instance_id, "audio_quality")
+                or "lossless"
+            )
+            == "lossless"
+        ]
+        if not instance_ids:
+            return
+        audio_format = AudioFormat(
+            content_type=ContentType.FLAC,
+            codec_type=ContentType.FLAC,
+            sample_rate=44100,
+            bit_depth=16,
+            channels=2,
+        )
+        placeholders = ", ".join(f":instance{index}" for index in range(len(instance_ids)))
+        await database.execute(
+            f"UPDATE {DB_TABLE_PROVIDER_MAPPINGS} SET audio_format = :audio_format "
+            f"WHERE media_type IN ('track', 'album') AND provider_instance IN ({placeholders})",
+            {
+                "audio_format": serialize_to_json(audio_format),
+                **{f"instance{index}": value for index, value in enumerate(instance_ids)},
+            },
+        )
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
+        logger.warning("Could not store the lossless format of Spotify tracks: %s", err)

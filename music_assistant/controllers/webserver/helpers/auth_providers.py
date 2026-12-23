@@ -8,23 +8,32 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 from urllib.parse import urlparse
 
+from aiohttp import ClientConnectorError
 from hass_client import HomeAssistantClient
-from hass_client.exceptions import BaseHassClientError
+from hass_client.exceptions import BaseHassClientError, NotConnected
 from hass_client.utils import base_url, get_auth_url, get_token, get_websocket_url
+from mashumaro import DataClassDictMixin, field_options
 from music_assistant_models.auth import AuthProviderType, User, UserRole
-from music_assistant_models.errors import AuthenticationFailed
+from music_assistant_models.errors import AuthenticationFailed, RateLimited
+from music_assistant_models.translations import resolve_translation
 
-from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION, MASS_LOGGER_NAME
+from music_assistant.constants import (
+    CONF_AUTH_ALLOW_SELF_REGISTRATION,
+    HOMEASSISTANT_SYSTEM_USER,
+    MASS_LOGGER_NAME,
+)
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.helpers.util import is_public_url, join_task
 
 if TYPE_CHECKING:
+    from hass_client.models import TokenDetails
+
     from music_assistant import MusicAssistant
     from music_assistant.controllers.webserver.auth import AuthenticationManager
     from music_assistant.controllers.webserver.helpers.login_flow import PendingLogin
@@ -43,6 +52,14 @@ UNKNOWN_USER_ID: Final = "unknown-user"
 # Seconds the URLs Home Assistant reports for itself are reused, and after a failed lookup
 HA_NETWORK_URLS_TTL: Final = 300
 HA_NETWORK_URLS_RETRY: Final = 30
+HA_LINK_REFUSED_MESSAGE: Final = (
+    "This Home Assistant account can not be linked to the Music Assistant account with the "
+    "same username. Please ask an administrator."
+)
+
+
+class HomeAssistantLinkRefused(AuthenticationFailed):
+    """Raised when a Home Assistant account may not sign in as the user matching its name."""
 
 
 def normalize_username(username: str) -> str:
@@ -113,7 +130,11 @@ async def get_ha_user_role(
         if TYPE_CHECKING:
             hass_prov = cast("HomeAssistantProvider", hass_prov)
         # Query HA for user list to check admin status
-        result = await hass_prov.hass.send_command("config/auth/list")
+        try:
+            result = await hass_prov.hass.send_command("config/auth/list")
+        except NotConnected as err:
+            # its own message is empty
+            raise RuntimeError("the Home Assistant plugin is not connected") from err
         if not result:
             raise RuntimeError("Failed to retrieve user list from Home Assistant")  # noqa: TRY301 - converted to AuthenticationFailed below
         for ha_user in result:
@@ -155,6 +176,8 @@ async def get_or_create_ha_user(
     :return: The user, which may be a disabled one, or None if none matches and
         allow_create is False.
     :raises AuthenticationFailed: If the role of a new user can not be read from Home Assistant.
+    :raises HomeAssistantLinkRefused: If the user matched by username may not be linked to the
+        Home Assistant account, or the username is reserved.
     """
     auth = mass.webserver.auth
     # Check if user already linked to HA
@@ -171,7 +194,13 @@ async def get_or_create_ha_user(
             return user
         if not linked:
             # User exists with this username - link them to HA provider
+            await _ensure_ha_username_link_allowed(mass, user, ha_user_id)
             await auth.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, ha_user_id)
+            LOGGER.info(
+                "Linked Home Assistant user %s to Music Assistant user %s by username",
+                ha_user_id,
+                user.user_id,
+            )
         # Update user with HA details if available (HA is source of truth)
         if display_name or avatar_url:
             user = await auth.update_user(
@@ -184,11 +213,20 @@ async def get_or_create_ha_user(
     if not allow_create:
         return None
 
+    username = normalize_username(username)
+    if username == HOMEASSISTANT_SYSTEM_USER:
+        LOGGER.warning(
+            "Refused to create a user for Home Assistant user %s: the username is reserved",
+            ha_user_id,
+        )
+        raise HomeAssistantLinkRefused(
+            HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
+        )
+
     # Determine role based on HA admin status
     role = await get_ha_user_role(mass, ha_user_id)
 
     # Create new user
-    username = normalize_username(username)
     user = await auth.create_user(
         username=username,
         role=role,
@@ -372,8 +410,35 @@ class AuthResult:
     success: bool
     user: User | None = None
     error: str | None = None
+    # the key of the error in the common errors strings
+    translation_key: str | None = None
     access_token: str | None = None
     return_url: str | None = None
+
+
+@dataclass
+class AuthFailure(DataClassDictMixin):
+    """A failed sign-in, as returned by the sign-in commands of the API."""
+
+    success: bool = field(default=False, init=False)
+    # in English; an API result carries it in the language of the client
+    error: str
+    # the key of the error in the common errors strings, also sent to the client
+    translation_key: str | None = None
+    translation_args: list[Any] = field(
+        default_factory=list, metadata=field_options(serialize="omit"), repr=False
+    )
+
+    def __post_serialize__(self, d: dict[str, Any]) -> dict[str, Any]:
+        """Localize the error when a resolver for the language of the client is active."""
+        if self.translation_key:
+            localized = resolve_translation(
+                f"errors.{self.translation_key}",
+                params=[str(arg) for arg in self.translation_args] or None,
+            )
+            if localized is not None:
+                d["error"] = localized
+        return d
 
 
 class LoginProvider(ABC):
@@ -496,6 +561,7 @@ class BuiltinLoginProvider(LoginProvider):
             return AuthResult(
                 success=False,
                 error=f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
+                translation_key=RateLimited.translation_key,
             )
 
         # First, look up user by username to get user_id
@@ -514,13 +580,21 @@ class BuiltinLoginProvider(LoginProvider):
         if not user_row or not user:
             # Record failed attempt
             await self._rate_limiter.record_failed_attempt(username)
-            return AuthResult(success=False, error="Invalid username or password")
+            return AuthResult(
+                success=False,
+                error="Invalid username or password",
+                translation_key="login_failed",
+            )
 
         # Check if user is enabled
         if not user.enabled:
             # Record failed attempt for disabled accounts too
             await self._rate_limiter.record_failed_attempt(username)
-            return AuthResult(success=False, error="User account is disabled")
+            return AuthResult(
+                success=False,
+                error="User account is disabled",
+                translation_key="user_account_disabled",
+            )
 
         # Successful login - clear any failed attempts
         await self._rate_limiter.clear_attempts(username)
@@ -666,9 +740,16 @@ class HomeAssistantOAuthProvider(LoginProvider):
 
         :param pending: The started sign-in.
         """
+        external_url = self.mass.webserver.external_url
         if pending.redirect_target == "app":
             # the remote browser opens this URL, so it must reach Home Assistant from anywhere
             ha_url = await self._get_public_ha_url()
+        elif external_url and pending.redirect_uri.startswith(f"{external_url}/"):
+            # the browser returns to the External URL, so it may be away from home. Without a
+            # public Home Assistant URL the sign-in keeps the URL that works from home
+            ha_url = await self._get_public_ha_url()
+            if not ha_url:
+                ha_url = await self._get_server_target_ha_url()
         else:
             ha_url = await self._get_server_target_ha_url()
         if not ha_url:
@@ -698,29 +779,13 @@ class HomeAssistantOAuthProvider(LoginProvider):
         """
         if not (code := params.get("code")):
             raise AuthenticationFailed("No authorization code received")
-        ha_url = await self._get_external_ha_url()
-        if not ha_url:
-            raise AuthenticationFailed("Home Assistant URL not configured")
 
         try:
             # Use base_url of callback as client_id (same as HA provider does)
             client_id = base_url(pending.redirect_uri)
-
-            # Use hass_client's get_token utility - no client_secret needed!
-            try:
-                token_details = await get_token(
-                    ha_url, code, client_id=client_id, code_verifier=pending.idp_code_verifier
-                )
-            except Exception as token_error:
-                self.logger.error(
-                    "Failed to get token from HA: %s (client_id: %s, ha_url: %s)",
-                    token_error,
-                    client_id,
-                    ha_url,
-                )
-                raise AuthenticationFailed(
-                    "Home Assistant did not accept the sign-in"
-                ) from token_error
+            ha_url, token_details = await self._exchange_code(
+                code, client_id, pending.idp_code_verifier
+            )
 
             access_token = token_details.get("access_token")
             if not access_token:
@@ -829,6 +894,21 @@ class HomeAssistantOAuthProvider(LoginProvider):
         # Fallback to configured URL
         return ha_url
 
+    async def _get_code_exchange_ha_urls(self) -> list[str]:
+        """Return the Home Assistant URLs this server exchanges a sign-in code on, in order."""
+        if not (ha_url := self._ha_url):
+            return []
+        if "supervisor" not in ha_url.lower():
+            return [ha_url]
+        # the add-on runs on the Home Assistant host, where the internal URL is reachable
+        network_urls = await self._get_network_urls()
+        candidates = (
+            network_urls.get("internal"),
+            network_urls.get("external"),
+            network_urls.get("cloud"),
+        )
+        return list(dict.fromkeys(url for url in candidates if url))
+
     @property
     def _ha_url(self) -> str | None:
         """Return the Home Assistant URL the hass provider is configured with."""
@@ -864,6 +944,43 @@ class HomeAssistantOAuthProvider(LoginProvider):
             }
             self._network_urls_expires_at = time.monotonic() + HA_NETWORK_URLS_TTL
             return self._network_urls
+
+    async def _exchange_code(
+        self, code: str, client_id: str, code_verifier: str
+    ) -> tuple[str, TokenDetails]:
+        """
+        Exchange the code of a sign-in for Home Assistant tokens.
+
+        :param code: The authorization code of the sign-in.
+        :param client_id: The client_id the code was issued to.
+        :param code_verifier: The PKCE code verifier of the sign-in.
+        :return: The Home Assistant URL that accepted the code and the tokens it returned.
+        :raises AuthenticationFailed: If no Home Assistant URL is known or Home Assistant does
+            not accept the code.
+        """
+        ha_urls = await self._get_code_exchange_ha_urls()
+        for ha_url in ha_urls:
+            try:
+                # Use hass_client's get_token utility - no client_secret needed!
+                token_details = await get_token(
+                    ha_url, code, client_id=client_id, code_verifier=code_verifier
+                )
+            except Exception as token_error:
+                # a failed connection never reached Home Assistant, so the code is still unused
+                if isinstance(token_error, ClientConnectorError) and ha_url != ha_urls[-1]:
+                    self.logger.debug("Cannot reach Home Assistant on %s: %s", ha_url, token_error)
+                    continue
+                self.logger.error(
+                    "Failed to get token from HA: %s (client_id: %s, ha_url: %s)",
+                    token_error,
+                    client_id,
+                    ha_url,
+                )
+                raise AuthenticationFailed(
+                    "Home Assistant did not accept the sign-in"
+                ) from token_error
+            return ha_url, token_details
+        raise AuthenticationFailed("Home Assistant URL not configured")
 
     async def _fetch_ha_user_id_via_websocket(self, ha_url: str, access_token: str) -> str | None:
         """
@@ -912,3 +1029,42 @@ class HomeAssistantOAuthProvider(LoginProvider):
             avatar_url,
             allow_create=self.allow_self_registration,
         )
+
+
+async def _ensure_ha_username_link_allowed(
+    mass: MusicAssistant, user: User, ha_user_id: str
+) -> None:
+    """
+    Raise when the user matched by username may not be linked to the Home Assistant account.
+
+    :param mass: MusicAssistant instance.
+    :param user: The enabled, not yet linked user whose username matches.
+    :param ha_user_id: Home Assistant user ID.
+    :raises HomeAssistantLinkRefused: If the link is refused.
+    """
+    reason: str | None = None
+    if user.role == UserRole.SERVICE or user.username == HOMEASSISTANT_SYSTEM_USER:
+        reason = "the account is a service account"
+    else:
+        links = await mass.webserver.auth.database.get_rows(
+            "user_auth_providers", {"user_id": user.user_id}
+        )
+        if any(link["provider_type"] != AuthProviderType.BUILTIN.value for link in links):
+            # this Home Assistant user is not linked to anyone, so any such link is someone else's
+            reason = "the account is already linked to another external account"
+        elif (
+            user.role == UserRole.ADMIN
+            and await get_ha_user_role(mass, ha_user_id) != UserRole.ADMIN
+        ):
+            reason = "the account is an administrator and the Home Assistant user is not"
+    if reason is None:
+        return
+    LOGGER.warning(
+        "Refused to link Home Assistant user %s to Music Assistant user %s by username: %s",
+        ha_user_id,
+        user.user_id,
+        reason,
+    )
+    raise HomeAssistantLinkRefused(
+        HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
+    )

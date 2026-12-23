@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 from music_assistant_models.enums import PlaybackState
@@ -11,13 +12,14 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 BASE_URL = "http://ma.local:8097"
 
 
 def _controller() -> PlayerQueuesController:
     """Create a bare controller holding streaming queues q1 and q2 with one item each."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
     ctrl.mass.streams.base_url = BASE_URL
@@ -44,10 +46,9 @@ def _controller() -> PlayerQueuesController:
 
 
 def _player(media: PlayerMedia | None) -> MagicMock:
-    """Build a native player reporting the given media."""
+    """Build a player whose rendering protocol reports the given media."""
     player = MagicMock()
-    player.active_output_protocol = "native"
-    player.current_media = media
+    player.resolve_output_protocol.return_value = SimpleNamespace(current_media=media)
     return player
 
 

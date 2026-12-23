@@ -8,32 +8,38 @@ import threading
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from sqlite3 import IntegrityError
+from functools import partial
+from sqlite3 import IntegrityError, OperationalError
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.api import SuccessResultMessage
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import ProviderSharing
+from music_assistant_models.enums import EventType, ProviderSharing
 from music_assistant_models.errors import (
     AuthenticationFailed,
     InsufficientPermissions,
     InvalidDataError,
+    SetupFailedError,
     UserNotFoundError,
 )
+from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.constants import (
-    CONF_PLAYERS,
     CONF_PROVIDERS,
+    DB_TABLE_BOOKMARKS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     HOMEASSISTANT_SYSTEM_USER,
 )
 from music_assistant.controllers.config import ConfigController
+from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver.auth import (
+    DB_SCHEMA_VERSION,
     JOIN_CODE_GLOBAL_FAILURE_CEILING,
     JOIN_CODE_GLOBAL_RATE_LIMIT_KEY,
     JOIN_CODE_LENGTH,
@@ -60,6 +66,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import (
     PRUNE_THRESHOLD,
+    AuthFailure,
     AuthResult,
     BuiltinLoginProvider,
     LoginRateLimiter,
@@ -70,11 +77,14 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
 )
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 from music_assistant.helpers.datetime import utc
-from music_assistant.helpers.json import json_loads
+from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.mass import MusicAssistant
 from tests.common import set_music_source_access
 
+# the port of every stub websocket connection, so that one from the address the stub gateway
+# dials from is the gateway's own connection
+CLIENT_PORT = 54321
 # a client's PKCE pair, and the arguments of a valid sign-in for the remote app
 CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 CLIENT_CHALLENGE = pkce_challenge(CLIENT_VERIFIER)
@@ -168,6 +178,76 @@ async def test_has_users_initially_empty(auth_manager: AuthenticationManager) ->
     """
     has_users = auth_manager.has_users
     assert has_users is False
+
+
+async def test_setup_database_stops_when_the_schema_version_can_not_be_read(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a failing read of the stored schema version stops the setup and keeps the users.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(username="keepme")
+
+    with (
+        patch.object(
+            auth_manager.database,
+            "get_row",
+            AsyncMock(side_effect=OperationalError("database is locked")),
+        ),
+        pytest.raises(SetupFailedError, match="database is locked"),
+    ):
+        await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+
+
+@pytest.mark.parametrize("stored_version", ["not-a-number", None])
+async def test_setup_database_stops_on_an_invalid_schema_version(
+    auth_manager: AuthenticationManager, stored_version: str | None
+) -> None:
+    """
+    Test that a stored schema version that is not a number stops the setup and changes nothing.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param stored_version: The invalid value stored as schema version.
+    """
+    user = await auth_manager.create_user(username="keepme")
+    await _store_auth_schema_version(auth_manager, stored_version)
+
+    with pytest.raises(SetupFailedError, match="schema version"):
+        await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+    row = await auth_manager.database.get_row("settings", {"key": "schema_version"})
+    assert row is not None
+    assert row["value"] == stored_version
+
+
+@pytest.mark.parametrize("stored_version", [*range(2, DB_SCHEMA_VERSION + 1), "missing"])
+async def test_setup_database_keeps_the_users_of_a_valid_schema_version(
+    auth_manager: AuthenticationManager, stored_version: int | str
+) -> None:
+    """
+    Test that the setup migrates from every valid stored schema version and keeps the users.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param stored_version: The stored schema version, or "missing" when none is stored.
+    """
+    user = await auth_manager.create_user(username="keepme")
+    if stored_version == "missing":
+        await auth_manager.database.delete("settings", {"key": "schema_version"})
+        await auth_manager.database.commit()
+    else:
+        await _store_auth_schema_version(auth_manager, str(stored_version))
+
+    await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+    row = await auth_manager.database.get_row("settings", {"key": "schema_version"})
+    assert row is not None
+    assert row["value"] == str(DB_SCHEMA_VERSION)
 
 
 async def test_create_user(auth_manager: AuthenticationManager) -> None:
@@ -293,7 +373,11 @@ async def test_authenticate_with_unknown_username_still_hashes_the_password(
         "builtin", {"username": "nosuchuser", "password": "some_password"}
     )
 
-    assert result == AuthResult(success=False, error="Invalid username or password")
+    assert result == AuthResult(
+        success=False,
+        error="Invalid username or password",
+        translation_key="login_failed",
+    )
     hash_password.assert_awaited_once()
 
 
@@ -364,12 +448,18 @@ async def test_authenticate_with_password_refuses_a_disabled_user(
     result = await auth_manager.authenticate_with_credentials(
         "builtin", {"username": "disabledlogin", "password": "secure_password_123"}
     )
-    assert result == AuthResult(success=False, error="User account is disabled")
+    assert result == AuthResult(
+        success=False, error="User account is disabled", translation_key="user_account_disabled"
+    )
 
     result = await auth_manager.authenticate_with_credentials(
         "builtin", {"username": "disabledlogin", "password": "wrong_password"}
     )
-    assert result == AuthResult(success=False, error="Invalid username or password")
+    assert result == AuthResult(
+        success=False,
+        error="Invalid username or password",
+        translation_key="login_failed",
+    )
 
 
 async def test_create_token(auth_manager: AuthenticationManager) -> None:
@@ -459,6 +549,78 @@ async def test_update_user_profile(auth_manager: AuthenticationManager) -> None:
     assert updated_user.display_name == "New Name"
     assert updated_user.avatar_url == "https://example.com/avatar.jpg"
     assert updated_user.username == user.username
+
+
+async def test_update_user_profile_notifies_preference_listeners(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that subscribers receive the old and new values until they unsubscribe.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(
+        username="prefsuser",
+        role=UserRole.USER,
+        preferences={"visualizer_preset": "one"},
+    )
+    set_current_user(user)
+    listener = MagicMock()
+    unsubscribe = auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "two"})
+    await auth_manager.update_user_preferences(user, {"visualizer_preset": "two"})
+    unsubscribe()
+    await auth_manager.update_user_preferences(user, {})
+
+    listener.assert_called_once_with(
+        user.user_id, {"visualizer_preset": "one"}, {"visualizer_preset": "two"}
+    )
+
+
+async def test_update_user_profile_diffs_against_stored_preferences(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a stale context user does not hide a revert to the login-time value.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(
+        username="revertuser",
+        role=UserRole.USER,
+        preferences={"visualizer_preset": "one"},
+    )
+    set_current_user(user)
+    listener = MagicMock()
+    auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "two"})
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "one"})
+
+    assert listener.call_args_list[-1].args == (
+        user.user_id,
+        {"visualizer_preset": "two"},
+        {"visualizer_preset": "one"},
+    )
+
+
+async def test_update_user_profile_skips_listeners_without_preferences(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a profile update touching no preferences signals nothing.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(username="nameonlyuser", role=UserRole.USER)
+    set_current_user(user)
+    listener = MagicMock()
+    auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(display_name="New Name")
+
+    listener.assert_not_called()
 
 
 async def test_change_password(auth_manager: AuthenticationManager) -> None:
@@ -630,6 +792,42 @@ async def test_cannot_disable_own_account(auth_manager: AuthenticationManager) -
         await auth_manager.disable_user(admin.user_id)
 
 
+@pytest.mark.parametrize("operation", ["disable", "delete"])
+async def test_admins_removing_each_other_at_once_keep_one_enabled_admin(
+    auth_manager: AuthenticationManager, operation: str
+) -> None:
+    """
+    Test that two admins disabling or deleting each other at once leave one enabled admin.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param operation: Whether the admins disable or delete each other.
+    """
+    first = await auth_manager.create_user(username="firstadmin", role=UserRole.ADMIN)
+    second = await auth_manager.create_user(username="secondadmin", role=UserRole.ADMIN)
+
+    async def remove(acting_admin: User, target: User) -> None:
+        set_current_user(acting_admin)
+        if operation == "disable":
+            await auth_manager.disable_user(target.user_id)
+        else:
+            await auth_manager.delete_user(target.user_id)
+
+    results = await asyncio.gather(
+        remove(first, second), remove(second, first), return_exceptions=True
+    )
+
+    refused = [result for result in results if isinstance(result, InvalidDataError)]
+    assert len(refused) == 1
+    assert refused[0].translation_key == "last_admin"
+    assert (
+        await auth_manager.database.get_count_from_query(
+            "SELECT user_id FROM users WHERE role = :role AND enabled = 1",
+            {"role": UserRole.ADMIN.value},
+        )
+        == 1
+    )
+
+
 async def test_user_preferences(auth_manager: AuthenticationManager) -> None:
     """
     Test updating user preferences.
@@ -644,6 +842,25 @@ async def test_user_preferences(auth_manager: AuthenticationManager) -> None:
 
     assert updated_user is not None
     assert updated_user.preferences == preferences
+
+
+async def test_user_preferences_update_is_announced(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """
+    Test that a preferences update tells the clients of that user that the user changed.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param mass_minimal: Minimal MusicAssistant instance.
+    """
+    user = await auth_manager.create_user(username="prefuser", role=UserRole.USER)
+    announced: list[str | None] = []
+    mass_minimal.subscribe(lambda event: announced.append(event.object_id), EventType.USER_UPDATED)
+
+    await auth_manager.update_user_preferences(user, {"theme": "dark"})
+    await asyncio.sleep(0)
+
+    assert announced == [user.user_id]
 
 
 async def test_link_user_to_provider(auth_manager: AuthenticationManager) -> None:
@@ -930,6 +1147,7 @@ async def test_delete_user_removes_dependent_rows(
     assert progress_delete.await_args_list == [
         call(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id}),
         call(DB_TABLE_PLAY_HISTORY, {"userid": user.user_id}),
+        call(DB_TABLE_BOOKMARKS, {"user_id": user.user_id}),
     ]
 
 
@@ -980,17 +1198,20 @@ async def test_delete_user_releases_its_music_sources(auth_manager: Authenticati
         "owner": None,
         "sharing": "members",
         "shared_users": [],
+        "shared_playback": "without_own",
     }
     # which leaves a private source visible to nobody until an admin sets its access
     assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/qobuz--private/access") == {
         "owner": None,
         "sharing": "private",
         "shared_users": [],
+        "shared_playback": "without_own",
     }
     assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/tidal--shared/access") == {
         "owner": admin.user_id,
         "sharing": "selected",
         "shared_users": [admin.user_id],
+        "shared_playback": "without_own",
     }
     assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/jellyfin--household/access") is None
 
@@ -1241,6 +1462,45 @@ async def test_update_user_profile_renames_a_user(auth_manager: AuthenticationMa
 
     assert updated_user.username == "newname"
     assert await auth_manager.get_user_by_username("oldname") is None
+
+
+async def test_update_user_profile_clears_the_display_name_and_avatar(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that a user can clear its display name and avatar url with an empty value."""
+    user = await auth_manager.create_user(
+        username="clearer", display_name="Clearer", avatar_url="https://example.com/a.jpg"
+    )
+    set_current_user(user)
+
+    updated_user = await auth_manager.update_user_profile(display_name="")
+    assert updated_user.display_name is None
+    assert updated_user.avatar_url == "https://example.com/a.jpg"
+
+    updated_user = await auth_manager.update_user_profile(avatar_url="")
+    assert updated_user.display_name is None
+    assert updated_user.avatar_url is None
+
+    stored_user = await auth_manager.get_user(user.user_id)
+    assert stored_user is not None
+    assert stored_user.display_name is None
+    assert stored_user.avatar_url is None
+
+
+async def test_update_user_profile_without_changes_keeps_the_profile(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that an update without any fields leaves the profile as it is."""
+    user = await auth_manager.create_user(
+        username="keeper", display_name="Keeper", avatar_url="https://example.com/k.jpg"
+    )
+    set_current_user(user)
+
+    updated_user = await auth_manager.update_user_profile()
+
+    assert updated_user.username == "keeper"
+    assert updated_user.display_name == "Keeper"
+    assert updated_user.avatar_url == "https://example.com/k.jpg"
 
 
 async def test_get_user_tokens(auth_manager: AuthenticationManager) -> None:
@@ -1744,8 +2004,10 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
     oauth_provider.complete_authorization = AsyncMock(return_value=user)
     pending = _start_app_sign_in(auth_manager)
 
-    result = await auth_manager.exchange_authorization_code(
-        pending.state, "idp_code", CLIENT_VERIFIER, device_name="Phone"
+    result = _as_sent(
+        await auth_manager.exchange_authorization_code(
+            pending.state, "idp_code", CLIENT_VERIFIER, device_name="Phone"
+        )
     )
 
     assert result["success"] is True
@@ -1757,8 +2019,8 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
     }
     assert await auth_manager.authenticate_with_token(result["access_token"]) is not None
     oauth_provider.complete_authorization.assert_awaited_once_with(pending, {"code": "idp_code"})
-    again = await auth_manager.exchange_authorization_code(
-        pending.state, "idp_code", CLIENT_VERIFIER
+    again = _as_sent(
+        await auth_manager.exchange_authorization_code(pending.state, "idp_code", CLIENT_VERIFIER)
     )
     assert again["success"] is False
     assert again["translation_key"] == "sign_in_expired"
@@ -1804,7 +2066,7 @@ async def test_exchange_refuses_an_invalid_sign_in(
     if expired:
         pending.expires_at = 0
 
-    result = await auth_manager.exchange_authorization_code(pending.state, code, verifier)
+    result = _as_sent(await auth_manager.exchange_authorization_code(pending.state, code, verifier))
 
     assert result["success"] is False
     assert result["translation_key"] == translation_key
@@ -1815,7 +2077,9 @@ async def test_exchange_refuses_an_invalid_sign_in(
 
 async def test_exchange_refuses_an_unknown_state(auth_manager: AuthenticationManager) -> None:
     """An exchange for a state that was never handed out fails."""
-    result = await auth_manager.exchange_authorization_code("w.unknown", "code", CLIENT_VERIFIER)
+    result = _as_sent(
+        await auth_manager.exchange_authorization_code("w.unknown", "code", CLIENT_VERIFIER)
+    )
 
     assert result == {
         "success": False,
@@ -1835,8 +2099,8 @@ async def test_exchange_passes_on_a_refusal_of_the_provider(
     )
     pending = _start_app_sign_in(auth_manager)
 
-    result = await auth_manager.exchange_authorization_code(
-        pending.state, "idp_code", CLIENT_VERIFIER
+    result = _as_sent(
+        await auth_manager.exchange_authorization_code(pending.state, "idp_code", CLIENT_VERIFIER)
     )
 
     assert result == {
@@ -1857,12 +2121,16 @@ async def test_failed_exchanges_are_rate_limited_per_connection(
         for _ in range(3):
             await auth_manager.exchange_authorization_code("w.unknown", "code", CLIENT_VERIFIER)
         pending = _start_app_sign_in(auth_manager)
-        throttled = await auth_manager.exchange_authorization_code(
-            pending.state, "idp_code", CLIENT_VERIFIER
+        throttled = _as_sent(
+            await auth_manager.exchange_authorization_code(
+                pending.state, "idp_code", CLIENT_VERIFIER
+            )
         )
         set_current_client_id("connection-b")
-        other = await auth_manager.exchange_authorization_code(
-            pending.state, "idp_code", CLIENT_VERIFIER
+        other = _as_sent(
+            await auth_manager.exchange_authorization_code(
+                pending.state, "idp_code", CLIENT_VERIFIER
+            )
         )
     finally:
         set_current_client_id(None)
@@ -1871,6 +2139,130 @@ async def test_failed_exchanges_are_rate_limited_per_connection(
     assert throttled["translation_key"] == "rate_limited"
     # the throttled attempt left the sign-in for a retry
     assert other["success"] is True
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "attempts", "translation_key"),
+    [
+        ("exchange_authorization_code", ("w.unknown", "c", CLIENT_VERIFIER), 1, "sign_in_expired"),
+        ("exchange_authorization_code", ("w.unknown", "c", CLIENT_VERIFIER), 4, "rate_limited"),
+        ("login", ("nobody", "wrong_password"), 1, "login_failed"),
+        ("login", ("nobody", "wrong_password"), 4, "rate_limited"),
+        ("exchange_join_code", ("WRONGCODE123",), 1, "join_code_invalid"),
+        ("exchange_join_code", ("WRONGCODE123",), 4, "rate_limited"),
+    ],
+    ids=[
+        "exchange_expired",
+        "exchange_throttled",
+        "login_invalid",
+        "login_throttled",
+        "join_code_invalid",
+        "join_code_throttled",
+    ],
+)
+async def test_sign_in_failures_read_in_the_language_of_the_client(
+    auth_manager: AuthenticationManager,
+    command: str,
+    args: tuple[str, ...],
+    attempts: int,
+    translation_key: str,
+) -> None:
+    """
+    A failed sign-in sent over the websocket or HTTP API reads in the language of the client.
+
+    :param command: The sign-in command of the authentication manager to call.
+    :param args: The arguments of the failing call.
+    :param attempts: How many times the call is made, the last result is checked.
+    :param translation_key: The expected translation key of the failure.
+    """
+    translations = TranslationController(auth_manager.mass)
+    translations._locales["nl"] = {f"common.errors.{translation_key}": "Vertaalde foutmelding"}
+    for _ in range(attempts - 1):
+        await getattr(auth_manager, command)(*args)
+    failure = await getattr(auth_manager, command)(*args)
+    assert isinstance(failure, AuthFailure)
+
+    with _client_locale(translations, "nl"):
+        websocket = json_loads(SuccessResultMessage(message_id="1", result=failure).to_json())
+        http = json_loads(json_dumps(failure))
+
+    expected = {
+        "success": False,
+        "error": "Vertaalde foutmelding",
+        "translation_key": translation_key,
+    }
+    assert websocket["result"] == expected
+    assert http == expected
+
+
+async def test_sign_in_failure_args_fill_the_error_but_are_not_sent(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock
+) -> None:
+    """The args of a failure fill the localized error, without a client the English is kept."""
+    oauth_provider.complete_authorization = AsyncMock(
+        side_effect=AuthenticationFailed(
+            "Unknown or disabled user: bob",
+            translation_key="unknown_or_disabled_user",
+            translation_args=["bob"],
+        )
+    )
+    pending = _start_app_sign_in(auth_manager)
+    failure = await auth_manager.exchange_authorization_code(
+        pending.state, "idp_code", CLIENT_VERIFIER
+    )
+    assert isinstance(failure, AuthFailure)
+    translations = TranslationController(auth_manager.mass)
+    translations._locales["nl"] = {
+        "common.errors.unknown_or_disabled_user": "Onbekende of uitgeschakelde gebruiker: {0}"
+    }
+
+    with _client_locale(translations, "nl"):
+        localized = failure.to_dict()
+
+    assert localized == {
+        "success": False,
+        "error": "Onbekende of uitgeschakelde gebruiker: bob",
+        "translation_key": "unknown_or_disabled_user",
+    }
+    assert failure.to_dict() == {
+        "success": False,
+        "error": "Unknown or disabled user: bob",
+        "translation_key": "unknown_or_disabled_user",
+    }
+
+
+def _as_sent(result: dict[str, Any] | AuthFailure) -> dict[str, Any]:
+    """
+    Return the result of a sign-in command as the API sends it to a client.
+
+    :param result: The result of the sign-in command.
+    """
+    return result.to_dict() if isinstance(result, AuthFailure) else result
+
+
+async def _store_auth_schema_version(
+    auth_manager: AuthenticationManager, version: str | None
+) -> None:
+    """Store the given value as schema version of the auth database."""
+    await auth_manager.database.insert_or_replace(
+        "settings", {"key": "schema_version", "value": version, "type": "int"}
+    )
+    await auth_manager.database.commit()
+
+
+@contextmanager
+def _client_locale(translations: TranslationController, locale: str) -> Iterator[None]:
+    """
+    Serialize API results in the given language, as for a client that set it.
+
+    :param translations: The translation controller to resolve the strings with.
+    :param locale: The language of the client.
+    """
+    token = TRANSLATION_RESOLVER.set(partial(translations.get_translation, locale=locale))
+    try:
+        yield
+    finally:
+        TRANSLATION_RESOLVER.reset(token)
 
 
 def _start_app_sign_in(auth_manager: AuthenticationManager) -> PendingLogin:
@@ -1933,10 +2325,12 @@ def _remote_access_gateway(
     Run a stub remote access gateway that connects from the given address.
 
     :param auth_manager: The authentication manager whose webserver runs the gateway.
-    :param connect_ip: The address the gateway connects to the local websocket on.
+    :param connect_ip: The address the gateway dials its connections from.
     :param sessions: The ids of the live gateway sessions.
     """
-    gateway = MagicMock(local_ws_url=f"ws://{connect_ip}:8095/ws", sessions=dict.fromkeys(sessions))
+    local_ws = MagicMock()
+    local_ws.get_extra_info.side_effect = {"sockname": (connect_ip, CLIENT_PORT)}.get
+    gateway = MagicMock(sessions=dict.fromkeys(sessions, MagicMock(local_ws=local_ws)))
     with patch.object(auth_manager.webserver.remote_access, "gateway", gateway):
         yield
 
@@ -1954,7 +2348,7 @@ def _calling_client(
     :param peer_ip: The address the connection came from.
     """
     transport = MagicMock()
-    transport.get_extra_info.side_effect = {"peername": (peer_ip, 54321)}.get
+    transport.get_extra_info.side_effect = {"peername": (peer_ip, CLIENT_PORT)}.get
     request = make_mocked_request(
         "GET", path, headers=headers, app=web.Application(), transport=transport
     )
@@ -3065,7 +3459,7 @@ async def test_authenticate_with_join_code_api(auth_manager: AuthenticationManag
     )
 
     # Call the API endpoint
-    result = await auth_manager.exchange_join_code(code)
+    result = _as_sent(await auth_manager.exchange_join_code(code))
 
     assert result["success"] is True
     assert "access_token" in result
@@ -3082,7 +3476,7 @@ async def test_authenticate_with_join_code_api_invalid(
 
     :param auth_manager: AuthenticationManager instance.
     """
-    result = await auth_manager.exchange_join_code("BADCODE")
+    result = _as_sent(await auth_manager.exchange_join_code("BADCODE"))
 
     assert result["success"] is False
     assert "error" in result
@@ -3250,11 +3644,11 @@ async def test_exchange_join_code_rate_limited(auth_manager: AuthenticationManag
     """
     # Three failures trip the progressive delay threshold.
     for _ in range(3):
-        result = await auth_manager.exchange_join_code("WRONGCODE123")
+        result = _as_sent(await auth_manager.exchange_join_code("WRONGCODE123"))
         assert result["success"] is False
 
     # The next attempt must be rejected for rate limiting, not just "invalid".
-    result = await auth_manager.exchange_join_code("WRONGCODE123")
+    result = _as_sent(await auth_manager.exchange_join_code("WRONGCODE123"))
     assert result["success"] is False
     assert "too many" in result["error"].lower()
 
@@ -3270,9 +3664,12 @@ async def test_exchange_join_code_rate_limit_concurrent_burst(
 
     :param auth_manager: AuthenticationManager instance.
     """
-    results = await asyncio.gather(
-        *(auth_manager.exchange_join_code("WRONGCODE123") for _ in range(10))
-    )
+    results = [
+        _as_sent(result)
+        for result in await asyncio.gather(
+            *(auth_manager.exchange_join_code("WRONGCODE123") for _ in range(10))
+        )
+    ]
 
     assert all(result["success"] is False for result in results)
     # Only the first 3 attempts may reach the actual code check; the rest must be throttled.
@@ -3298,14 +3695,14 @@ async def test_exchange_join_code_success_does_not_reset_rate_limit(
 
     # A couple of failures, still below the throttle threshold.
     for _ in range(2):
-        assert (await auth_manager.exchange_join_code("NOPE12345678"))["success"] is False
+        assert (_as_sent(await auth_manager.exchange_join_code("NOPE12345678")))["success"] is False
 
     # A valid exchange still succeeds but must not wipe the counter.
-    assert (await auth_manager.exchange_join_code(code))["success"] is True
+    assert (_as_sent(await auth_manager.exchange_join_code(code)))["success"] is True
 
     # The third failure trips the threshold, throttling further attempts.
-    assert (await auth_manager.exchange_join_code("NOPE12345678"))["success"] is False
-    result = await auth_manager.exchange_join_code(code)
+    assert (_as_sent(await auth_manager.exchange_join_code("NOPE12345678")))["success"] is False
+    result = _as_sent(await auth_manager.exchange_join_code(code))
     assert result["success"] is False
     assert "too many" in result["error"].lower()
 
@@ -3327,15 +3724,15 @@ async def test_exchange_join_code_rate_limit_is_per_connection(
     # One guest burns through the progressive delay threshold with a stale code.
     set_current_client_id("connection-a")
     for _ in range(3):
-        assert (await auth_manager.exchange_join_code("EXPIRED12345"))["success"] is False
-    result = await auth_manager.exchange_join_code("EXPIRED12345")
+        assert (_as_sent(await auth_manager.exchange_join_code("EXPIRED12345")))["success"] is False
+    result = _as_sent(await auth_manager.exchange_join_code("EXPIRED12345"))
     assert "too many" in result["error"].lower()
 
     # A second guest is unaffected, both for a bad code and for a valid one.
     set_current_client_id("connection-b")
-    result = await auth_manager.exchange_join_code("EXPIRED12345")
+    result = _as_sent(await auth_manager.exchange_join_code("EXPIRED12345"))
     assert "invalid" in result["error"].lower()
-    assert (await auth_manager.exchange_join_code(code))["success"] is True
+    assert (_as_sent(await auth_manager.exchange_join_code(code)))["success"] is True
 
 
 async def test_exchange_join_code_success_clears_connection_rate_limit(
@@ -3354,18 +3751,18 @@ async def test_exchange_join_code_success_clears_connection_rate_limit(
 
     set_current_client_id("connection-c")
     for _ in range(2):
-        assert (await auth_manager.exchange_join_code("MISTYPED1234"))["success"] is False
+        assert (_as_sent(await auth_manager.exchange_join_code("MISTYPED1234")))["success"] is False
 
-    assert (await auth_manager.exchange_join_code(code))["success"] is True
+    assert (_as_sent(await auth_manager.exchange_join_code(code)))["success"] is True
 
     # Without the reset, the fourth failure overall would trip the threshold.
     for _ in range(2):
-        result = await auth_manager.exchange_join_code("MISTYPED1234")
+        result = _as_sent(await auth_manager.exchange_join_code("MISTYPED1234"))
         assert "invalid" in result["error"].lower()
 
     # The shared bucket of connection-less callers is untouched by all of this.
     set_current_client_id(None)
-    result = await auth_manager.exchange_join_code("MISTYPED1234")
+    result = _as_sent(await auth_manager.exchange_join_code("MISTYPED1234"))
     assert "invalid" in result["error"].lower()
 
 
@@ -3390,7 +3787,7 @@ async def test_exchange_join_code_global_ceiling_throttles_every_client(
 
     # An untouched connection is throttled, even when it presents a valid code.
     set_current_client_id("connection-never-seen-before")
-    result = await auth_manager.exchange_join_code(code)
+    result = _as_sent(await auth_manager.exchange_join_code(code))
     assert result["success"] is False
     assert "too many" in result["error"].lower()
 
@@ -3411,20 +3808,23 @@ async def test_exchange_join_code_rate_limit_falls_back_to_peer_address(
 
     set_current_peer_address("192.0.2.10")
     for _ in range(3):
-        assert (await auth_manager.exchange_join_code("EXPIRED12345"))["success"] is False
-    assert "too many" in (await auth_manager.exchange_join_code("EXPIRED12345"))["error"].lower()
+        assert (_as_sent(await auth_manager.exchange_join_code("EXPIRED12345")))["success"] is False
+    assert (
+        "too many"
+        in (_as_sent(await auth_manager.exchange_join_code("EXPIRED12345")))["error"].lower()
+    )
 
     # A caller from another address is unaffected.
     set_current_peer_address("192.0.2.11")
-    assert (await auth_manager.exchange_join_code(code))["success"] is True
+    assert (_as_sent(await auth_manager.exchange_join_code(code)))["success"] is True
 
     # An address can be shared by everyone behind a proxy, so success must not clear it.
     set_current_peer_address("192.0.2.10")
-    assert "too many" in (await auth_manager.exchange_join_code(code))["error"].lower()
+    assert "too many" in (_as_sent(await auth_manager.exchange_join_code(code)))["error"].lower()
 
     # A websocket client id always wins over the peer address.
     set_current_client_id("connection-e")
-    assert (await auth_manager.exchange_join_code(code))["success"] is True
+    assert (_as_sent(await auth_manager.exchange_join_code(code)))["success"] is True
 
 
 def test_mask_join_code() -> None:
@@ -3563,6 +3963,17 @@ async def test_resolve_command_impersonation(auth_manager: AuthenticationManager
     resolved = await resolve_command_impersonation(auth_manager.mass, args)
     assert resolved == standard_user
 
+    # user wins over the deprecated username alias, both are popped
+    args = {"user": "user_a", "username": "admin"}
+    assert await resolve_command_impersonation(auth_manager.mass, args) == standard_user
+    assert args == {}
+
+    # a disabled user can not be impersonated
+    await auth_manager.disable_user(standard_user.user_id)
+    with pytest.raises(UserNotFoundError):
+        await resolve_command_impersonation(auth_manager.mass, {"user": "user_a"})
+    await auth_manager.enable_user(standard_user.user_id)
+
     # a caller without the users.impersonate scope may not impersonate another user
     set_current_user(standard_user)
     with pytest.raises(InsufficientPermissions):
@@ -3630,6 +4041,29 @@ async def test_resolve_command_impersonation_provider_link(
         await resolve_command_impersonation(
             auth_manager.mass, {"user": {"provider": "homeassistant", "user_id": "ha-user-1"}}
         )
+
+
+async def test_resolve_command_impersonation_checks_the_target_scope(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The impersonated user must hold the command's scope, as impersonation grants nothing."""
+    service_user = await auth_manager.create_user(username="ha_service", role=UserRole.SERVICE)
+    guest_user = await auth_manager.create_user(username="guest", role=UserRole.GUEST)
+    set_current_user(service_user)
+    set_impersonated_user(None)
+    mass = auth_manager.mass
+
+    # a guest holds library.read, and one scope of a tuple suffices like for the caller
+    assert await resolve_command_impersonation(mass, {"user": "guest"}, Scope.LIBRARY_READ)
+    assert await resolve_command_impersonation(
+        mass, {"user": "guest"}, (Scope.LIBRARY_WRITE, Scope.LIBRARY_READ)
+    )
+    # a command without a required scope checks nothing
+    assert await resolve_command_impersonation(mass, {"user": "guest"}) == guest_user
+
+    # the service caller holds library.write, the guest it acts for does not
+    with pytest.raises(InsufficientPermissions, match="impersonated user lacks"):
+        await resolve_command_impersonation(mass, {"user": "guest"}, Scope.LIBRARY_WRITE)
 
 
 def test_has_scope() -> None:
@@ -3886,36 +4320,59 @@ async def test_replace_player_in_user_filters_updates_live_sessions(
     assert session.authenticated_user.player_filter == ["sonos_1"]
 
 
-async def test_prune_stale_user_filters(auth_manager: AuthenticationManager) -> None:
-    """
-    Test that filter entries pointing at unknown players are cleaned up on startup.
-
-    :param auth_manager: AuthenticationManager instance.
-    """
-    auth_manager.mass.config.set(f"{CONF_PLAYERS}/player_live", {"player_id": "player_live"})
-    user = await auth_manager.create_user(
-        username="stale",
-        player_filter=["player_gone", "player_live"],
-    )
-
-    await auth_manager._prune_stale_user_filters()
-
-    assert await _get_filters(auth_manager, user.user_id) == ([], ["player_live"])
-
-
-async def test_prune_stale_user_filters_ignores_empty_config(
-    auth_manager: AuthenticationManager,
+async def test_update_user_profile_updates_own_live_session(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
 ) -> None:
     """
-    Test that filters are left alone when nothing is configured (yet).
+    Test that auth/me on a live session returns the profile the user just saved.
 
     :param auth_manager: AuthenticationManager instance.
+    :param mass_minimal: Minimal MusicAssistant instance.
     """
-    user = await auth_manager.create_user(
-        username="noconfig",
-        player_filter=["player_gone"],
+    user = await auth_manager.create_user(username="selfeditor")
+    session = await _create_ws_client(mass_minimal, user.user_id)
+    set_current_user(session.authenticated_user)
+
+    await auth_manager.update_user_profile(
+        display_name="Self Editor", preferences={"onboarding": {"intent": "listen"}}
     )
 
-    await auth_manager._prune_stale_user_filters()
+    set_current_user(session.authenticated_user)
+    me = await auth_manager.get_current_user_info()
+    assert me.display_name == "Self Editor"
+    assert me.preferences == {"onboarding": {"intent": "listen"}}
 
-    assert await _get_filters(auth_manager, user.user_id) == ([], ["player_gone"])
+
+async def test_update_user_profile_by_admin_updates_the_users_live_session(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """
+    Test that an admin editing another user reaches the live session of that user.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param mass_minimal: Minimal MusicAssistant instance.
+    """
+    admin = await auth_manager.create_user(username="editadmin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="edited")
+    admin_session = await _create_ws_client(mass_minimal, admin.user_id)
+    user_session = await _create_ws_client(mass_minimal, user.user_id)
+    set_current_user(admin_session.authenticated_user)
+
+    await auth_manager.update_user_profile(
+        user_id=user.user_id,
+        username="renamed",
+        display_name="Edited User",
+        avatar_url="https://example.com/avatar.png",
+        preferences={"theme": "dark"},
+    )
+
+    set_current_user(user_session.authenticated_user)
+    me = await auth_manager.get_current_user_info()
+    assert me.username == "renamed"
+    assert me.display_name == "Edited User"
+    assert me.avatar_url == "https://example.com/avatar.png"
+    assert me.preferences == {"theme": "dark"}
+    # the session of the admin keeps its own profile
+    assert admin_session.authenticated_user is not None
+    assert admin_session.authenticated_user.username == "editadmin"
+    assert admin_session.authenticated_user.preferences == {}

@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import logging
 import secrets
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from datetime import datetime, timedelta
@@ -29,10 +30,11 @@ from music_assistant_models.errors import (
     InsufficientPermissions,
     InvalidDataError,
     RateLimited,
+    SetupFailedError,
 )
 
 from music_assistant.constants import (
-    CONF_PLAYERS,
+    DB_TABLE_BOOKMARKS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     HOMEASSISTANT_SYSTEM_USER,
@@ -50,6 +52,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_custom_role_scopes,
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import (
+    AuthFailure,
     AuthResult,
     BuiltinLoginProvider,
     HomeAssistantOAuthProvider,
@@ -85,7 +88,7 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.auth")
 PREF_SIDEBAR_SHORTCUTS = "sidebar.shortcuts"
 
 # Database schema version
-DB_SCHEMA_VERSION = 5
+DB_SCHEMA_VERSION = 6
 
 # Token expiration constants (in days)
 TOKEN_SHORT_LIVED_EXPIRATION = 30  # Short-lived tokens (auto-renewing on use)
@@ -130,6 +133,9 @@ JOIN_CODE_GLOBAL_FAILURE_CEILING = 1000
 JOIN_CODE_GLOBAL_COOLDOWN_SECONDS = 60
 
 
+type PreferencesChangedCallback = Callable[[str, dict[str, Any] | None, dict[str, Any]], None]
+
+
 class AuthenticationManager:
     """Manager for authentication and user management (part of webserver controller)."""
 
@@ -159,8 +165,12 @@ class AuthenticationManager:
         self._auth_exchange_rate_limiter = LoginRateLimiter(subject="client")
         # Serialises the read-modify-write of the user access filters
         self._user_filter_lock = asyncio.Lock()
+        # Holds the last-admin check and the write that takes admin access away together, so
+        # two admins removing each other at once cannot both pass the check
+        self._last_admin_lock = asyncio.Lock()
         self._custom_roles: dict[str, Role] = {}
         self._access_revoked_callbacks: list[Callable[[User], None]] = []
+        self._preferences_changed_callbacks: list[PreferencesChangedCallback] = []
 
     async def setup(self) -> None:
         """Initialize the authentication manager."""
@@ -184,9 +194,6 @@ class AuthenticationManager:
 
         # migrate the Home Assistant system user of pre-existing installs to the service role
         await self._migrate_system_user_role()
-
-        # repair filters that were left pointing at removed providers/players
-        await self._prune_stale_user_filters()
 
         # clear rows left behind by user deletions from before those were cleaned up
         await self._prune_orphaned_user_rows()
@@ -275,7 +282,7 @@ class AuthenticationManager:
             return None
         except pyjwt.InvalidTokenError:
             self.logger.debug("Token is not a valid JWT, trying legacy hash lookup")
-        except Exception as err:
+        except ValueError as err:
             self.logger.debug("Error decoding JWT token: %s, trying legacy hash lookup", err)
 
         # Fallback to legacy hash-based token lookup
@@ -607,17 +614,17 @@ class AuthenticationManager:
 
         :param user: The user to update.
         :param username: New username (optional).
-        :param display_name: New display name (optional).
-        :param avatar_url: New avatar URL (optional).
+        :param display_name: New display name, an empty string clears it (optional).
+        :param avatar_url: New avatar URL, an empty string clears it (optional).
         """
-        updates = {}
+        updates: dict[str, str | None] = {}
         if username is not None:
             # Normalize username for case-insensitive authentication
             updates["username"] = normalize_username(username)
         if display_name is not None:
-            updates["display_name"] = display_name
+            updates["display_name"] = display_name or None
         if avatar_url is not None:
-            updates["avatar_url"] = avatar_url
+            updates["avatar_url"] = avatar_url or None
 
         if updates:
             await self.database.update("users", {"user_id": user.user_id}, updates)
@@ -625,7 +632,25 @@ class AuthenticationManager:
         # Return updated user
         updated_user = await self.get_user(user.user_id)
         assert updated_user is not None  # User exists, so get_user must return it
+        self.webserver.update_active_user(updated_user)
         return updated_user
+
+    def subscribe_user_preferences_changed(
+        self, callback: PreferencesChangedCallback
+    ) -> Callable[[], None]:
+        """
+        Subscribe to changes in stored user preferences.
+
+        :param callback: Called with the user ID, previous preferences and saved preferences.
+        :return: Callable that removes the subscription.
+        """
+        self._preferences_changed_callbacks.append(callback)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._preferences_changed_callbacks.remove(callback)
+
+        return _unsubscribe
 
     async def update_user_preferences(
         self,
@@ -653,6 +678,10 @@ class AuthenticationManager:
         # Return updated user
         updated_user = await self.get_user(user.user_id)
         assert updated_user is not None  # User exists, so get_user must return it
+        self.webserver.update_active_user(updated_user)
+        if current_user.preferences != preferences:
+            for callback in tuple(self._preferences_changed_callbacks):
+                callback(user.user_id, current_user.preferences, preferences)
         return updated_user
 
     async def update_provider_link(
@@ -919,12 +948,13 @@ class AuthenticationManager:
                 "This role can not own a music source.",
                 translation_key="role_can_not_own_music_sources",
             )
-        await self._ensure_not_last_admin(user_row)
-        await self.database.update(
-            "users",
-            {"user_id": user_id},
-            {"role": new_role},
-        )
+        async with self._last_admin_lock:
+            await self._ensure_not_last_admin(user_row)
+            await self.database.update(
+                "users",
+                {"user_id": user_id},
+                {"role": new_role},
+            )
 
         # a session holds the User it authenticated with, so it must reconnect to get the new role
         self.webserver.disconnect_websockets_for_user(user_id)
@@ -959,6 +989,7 @@ class AuthenticationManager:
         The Home Assistant system user can not be disabled.
 
         :param user_id: The user ID.
+        :raises InvalidDataError: If the user is the last enabled administrator.
         """
         admin_user = get_current_user()
         if not admin_user:
@@ -968,17 +999,19 @@ class AuthenticationManager:
         if user_id == admin_user.user_id:
             raise InvalidDataError("Cannot disable your own account")
 
-        # Look up the user before disabling (get_user hides disabled accounts)
-        user_row = await self.database.get_row("users", {"user_id": user_id})
-        if not user_row:
-            raise InvalidDataError("User not found")
-        _refuse_system_user(user_row["username"])
+        async with self._last_admin_lock:
+            # Look up the user before disabling (get_user hides disabled accounts)
+            user_row = await self.database.get_row("users", {"user_id": user_id})
+            if not user_row:
+                raise InvalidDataError("User not found")
+            _refuse_system_user(user_row["username"])
+            await self._ensure_not_last_admin(user_row)
 
-        await self.database.update(
-            "users",
-            {"user_id": user_id},
-            {"enabled": 0},
-        )
+            await self.database.update(
+                "users",
+                {"user_id": user_id},
+                {"enabled": 0},
+            )
 
         # Disconnect all WebSocket connections for this user
         self.webserver.disconnect_websockets_for_user(user_id)
@@ -1017,7 +1050,7 @@ class AuthenticationManager:
         provider_id: str = "builtin",
         device_name: str | None = None,
         **extra_credentials: Any,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | AuthFailure:
         """
         Authenticate user with credentials via WebSocket.
 
@@ -1047,16 +1080,12 @@ class AuthenticationManager:
                 username or "<not provided>",
                 provider_id,
             )
-            return {
-                "success": False,
-                "error": auth_result.error or "Authentication failed",
-            }
+            return AuthFailure(
+                auth_result.error or "Authentication failed", auth_result.translation_key
+            )
 
         if not auth_result.user:
-            return {
-                "success": False,
-                "error": "Authentication failed: no user returned",
-            }
+            return AuthFailure("Authentication failed: no user returned")
 
         # Create short-lived access token with device name if provided
         token_name = device_name or f"WebSocket Session - {auth_result.user.username}"
@@ -1261,7 +1290,7 @@ class AuthenticationManager:
     @api_command("auth/exchange", authenticated=False)
     async def exchange_authorization_code(
         self, state: str, code: str, code_verifier: str, device_name: str | None = None
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | AuthFailure:
         """
         Complete a sign-in that returned to the remote app, for an access token.
 
@@ -1283,11 +1312,10 @@ class AuthenticationManager:
                 rate_limit_key,
                 remaining_delay,
             )
-            return {
-                "success": False,
-                "error": f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
-                "translation_key": RateLimited.translation_key,
-            }
+            return AuthFailure(
+                f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
+                RateLimited.translation_key,
+            )
 
         try:
             user = await self._complete_app_sign_in(
@@ -1296,7 +1324,7 @@ class AuthenticationManager:
         except AuthenticationFailed as err:
             await self._auth_exchange_rate_limiter.record_failed_attempt(rate_limit_key)
             self.logger.warning("Sign-in exchange failed: %s", err)
-            return {"success": False, "error": str(err), "translation_key": err.translation_key}
+            return AuthFailure(str(err), err.translation_key, err.translation_args)
         if key_is_exclusive:
             await self._auth_exchange_rate_limiter.clear_attempts(rate_limit_key)
 
@@ -1419,6 +1447,7 @@ class AuthenticationManager:
         The Home Assistant system user can not be deleted.
 
         :param user_id: The user ID.
+        :raises InvalidDataError: If the user is the last enabled administrator.
         """
         admin_user = get_current_user()
         if not admin_user:
@@ -1428,20 +1457,23 @@ class AuthenticationManager:
         if user_id == admin_user.user_id:
             raise InvalidDataError("Cannot delete your own account")
 
-        # Look up the username before deleting
-        user_row = await self.database.get_row("users", {"user_id": user_id})
-        if not user_row:
-            raise InvalidDataError("User not found")
-        _refuse_system_user(user_row["username"])
+        async with self._last_admin_lock:
+            # Look up the username before deleting
+            user_row = await self.database.get_row("users", {"user_id": user_id})
+            if not user_row:
+                raise InvalidDataError("User not found")
+            _refuse_system_user(user_row["username"])
+            await self._ensure_not_last_admin(user_row)
 
-        # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
-        # key enforcement is off on our connections, so remove those rows here.
-        for table in ("auth_tokens", "join_codes", "user_auth_providers"):
-            await self.database.delete(table, {"user_id": user_id})
-        await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
-        await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
-        await self.database.delete("users", {"user_id": user_id})
-        await self.database.commit()
+            # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
+            # key enforcement is off on our connections, so remove those rows here.
+            for table in ("auth_tokens", "join_codes", "user_auth_providers"):
+                await self.database.delete(table, {"user_id": user_id})
+            await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
+            await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
+            await self.mass.music.database.delete(DB_TABLE_BOOKMARKS, {"user_id": user_id})
+            await self.database.delete("users", {"user_id": user_id})
+            await self.database.commit()
 
         # the music sources this user owned or was given access to outlive it
         self.mass.config.release_user_sources(user_id)
@@ -1498,8 +1530,9 @@ class AuthenticationManager:
         """
         Create a custom user role (requires the users.manage scope).
 
-        A custom role holds the scopes of a guest and those a granted scope is of no use
-        without as well, and is never granted the scopes that stay with the admin role.
+        A custom role always browses, plays and controls players and queues, holds the scopes
+        a granted scope is of no use without as well, and is never granted the scopes that
+        stay with the admin role.
 
         :param name: The name of the role, unique among all roles.
         :param scopes: The scopes the role grants.
@@ -1597,13 +1630,11 @@ class AuthenticationManager:
                 {"user_id": target_user.user_id},
                 {"player_filter": json_dumps(player_filter)},
             )
-            self.webserver.update_active_user_filters(
-                target_user.user_id, player_filter=player_filter
-            )
-        # Refresh target user to get updated filters
-        refreshed_user = await self.get_user(target_user.user_id)
-        if not refreshed_user:
-            raise InvalidDataError("Failed to refresh user after filter update")
+            # Refresh target user to get updated filters
+            refreshed_user = await self.get_user(target_user.user_id)
+            if not refreshed_user:
+                raise InvalidDataError("Failed to refresh user after filter update")
+            self.webserver.update_active_user(refreshed_user)
         return refreshed_user
 
     async def remove_from_user_filters(self, player_ids: Collection[str] = ()) -> None:
@@ -1709,11 +1740,12 @@ class AuthenticationManager:
 
         Users can update their own profile. Admins can update any user including role and password.
         The username, role and password of the Home Assistant system user can not be changed.
+        A guest can not change its own username or password.
 
         :param user_id: User ID to update (optional, defaults to current user).
         :param username: New username (optional, minimum 2 characters, must not be in use).
-        :param display_name: New display name (optional).
-        :param avatar_url: New avatar URL (optional).
+        :param display_name: New display name, an empty string clears it (optional).
+        :param avatar_url: New avatar URL, an empty string clears it (optional).
         :param password: New password (optional, minimum 8 characters).
         :param role: The id of the (builtin or custom) role to assign (optional, set by admin only).
         :param preferences: User preferences dict (completely replaces existing, optional).
@@ -1741,6 +1773,15 @@ class AuthenticationManager:
 
         if username is not None or password or role:
             _refuse_system_user(target_user.username)
+        # Guest access is temporary by design, deny a guest credentials that would outlive it
+        if (
+            (username is not None or password)
+            and target_user.role == UserRole.GUEST
+            and not may_manage_users
+        ):
+            raise InsufficientPermissions(
+                "A guest account can not change its own username or password"
+            )
         if username is not None:
             await self._ensure_valid_username(username, target_user.user_id)
 
@@ -1762,7 +1803,7 @@ class AuthenticationManager:
             target_user = refreshed_user
 
         # Update basic profile fields
-        if username or display_name or avatar_url:
+        if username is not None or display_name is not None or avatar_url is not None:
             updated_user = await self.update_user(
                 target_user,
                 username=username,
@@ -1980,7 +2021,7 @@ class AuthenticationManager:
         return datetime.fromisoformat(str(row["expires_at"])) if row else None
 
     @api_command("auth/join_code/exchange", authenticated=False)
-    async def exchange_join_code(self, code: str) -> dict[str, Any]:
+    async def exchange_join_code(self, code: str) -> dict[str, Any] | AuthFailure:
         """
         Exchange a join code for an access token (public API).
 
@@ -2002,10 +2043,7 @@ class AuthenticationManager:
                 await self._join_code_global_rate_limiter.record_failed_attempt(
                     JOIN_CODE_GLOBAL_RATE_LIMIT_KEY
                 )
-                return {
-                    "success": False,
-                    "error": "Invalid or expired join code",
-                }
+                return AuthFailure("Invalid or expired join code", "join_code_invalid")
 
             # A bucket is only cleared when it belongs to one caller alone, so presenting a
             # valid code never lifts the throttle for anyone else.
@@ -2025,10 +2063,7 @@ class AuthenticationManager:
                 },
             }
         except pyjwt.InvalidTokenError:
-            return {
-                "success": False,
-                "error": "Failed to create access token",
-            }
+            return AuthFailure("Failed to create access token")
 
     @api_command("auth/join_codes", required_scope=Scope.USERS_MANAGE)
     async def list_join_codes(self, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -2068,9 +2103,13 @@ class AuthenticationManager:
                 prev_version = int(db_row["value"])
             else:
                 prev_version = DB_SCHEMA_VERSION
-        except KeyError, ValueError, Exception:
-            # settings table doesn't exist yet or other error
-            prev_version = 0
+        except (TypeError, ValueError, sqlite3.Error) as err:
+            # migrating from an unknown version could delete all users, so stop instead
+            msg = (
+                "Could not read the schema version of the auth database "
+                f"({self.database.db_path}): {err}. Nothing was changed."
+            )
+            raise SetupFailedError(msg) from err
 
         # Perform migration if needed
         if prev_version < DB_SCHEMA_VERSION:
@@ -2255,6 +2294,18 @@ class AuthenticationManager:
                     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
                 )
                 """
+            )
+            await self.database.commit()
+
+        # Migration to version 6: the shared guest accounts of party, music quiz and the
+        # dashboard viewer only sign in with a join code. Their builtin login link holds the
+        # password hash (provider_user_id), so deleting the link removes the password.
+        if from_version < 6:
+            await self.database.execute(
+                "DELETE FROM user_auth_providers WHERE provider_type = :provider_type "
+                "AND user_id IN (SELECT user_id FROM users WHERE role = :role AND username IN "
+                "('party_guest', 'music_quiz_guest', 'dashboard_viewer'))",
+                {"provider_type": AuthProviderType.BUILTIN.value, "role": UserRole.GUEST.value},
             )
             await self.database.commit()
 
@@ -2487,17 +2538,8 @@ class AuthenticationManager:
             await self.database.commit()
             if total > 0:
                 self.logger.info("Cleaned up %d row(s) of deleted user(s)", total)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - optional hygiene, see the comment above
             self.logger.warning("Failed to clean up rows of deleted users: %s", err)
-
-    async def _prune_stale_user_filters(self) -> None:
-        """Drop user access filter entries for players that no longer exist."""
-        known_players = set(self.mass.config.get(CONF_PLAYERS, {}))
-        # an empty config section means nothing is configured yet, which must not be
-        # mistaken for everything having been removed
-        await self._rewrite_user_filters(
-            keep_player=(lambda x: x in known_players) if known_players else None,
-        )
 
     async def _rewrite_user_filters(
         self,
@@ -2556,7 +2598,8 @@ class AuthenticationManager:
                 )
                 # a session holds its own copy of the User object, so the live ones have to
                 # follow or they keep applying the filter that was just rewritten
-                self.webserver.update_active_user_filters(row["user_id"], player_filter=remaining)
+                if user := await self.get_user(row["user_id"]):
+                    self.webserver.update_active_user(user)
 
     async def _migrate_playlog_to_first_user(self, user_id: str) -> None:
         """
@@ -2576,7 +2619,7 @@ class AuthenticationManager:
             )
             await self.mass.music.database.commit()
             self.logger.info("Migrated existing playlog entries to first user: %s", user_id)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - best effort, must not block creating the first user
             self.logger.warning("Failed to migrate playlog entries: %s", err)
 
     async def _update_profile_password(
@@ -2606,7 +2649,7 @@ class AuthenticationManager:
         else:
             self.logger.info("Password changed for user %s", target_user.username)
 
-    async def _check_join_code_rate_limit(self, key: str) -> dict[str, Any] | None:
+    async def _check_join_code_rate_limit(self, key: str) -> AuthFailure | None:
         """
         Check the join code exchange throttles that apply to the calling client.
 
@@ -2636,12 +2679,10 @@ class AuthenticationManager:
                 ),
                 remaining_delay,
             )
-            return {
-                "success": False,
-                "error": (
-                    f"Too many failed attempts. Please try again in {remaining_delay} seconds."
-                ),
-            }
+            return AuthFailure(
+                f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
+                RateLimited.translation_key,
+            )
         return None
 
     async def _exchange_join_code(self, code: str) -> str | None:
