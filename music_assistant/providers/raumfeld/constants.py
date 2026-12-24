@@ -6,11 +6,7 @@ import aiohttp
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
 
-from music_assistant.constants import (
-    CONF_ENTRY_ENABLE_ICY_METADATA,
-    CONF_ENTRY_FLOW_MODE,
-    create_sample_rates_config_entry,
-)
+from music_assistant.constants import create_sample_rates_config_entry
 
 # Errors expected when the host is (temporarily) unreachable or a zone/room cannot be
 # resolved; used to narrow the try/except around host communication. KeyError is one of
@@ -135,24 +131,15 @@ CONF_ENTRY_RESTART_ON_JOIN = ConfigEntry(
     advanced=True,
 )
 
-# Per-player config entries (MA adds the flow sample-rate entry itself).
+# Per-player config entries.
 PLAYER_CONFIG_ENTRIES = [
-    # Flow mode on by default. The zone renderer has no SetNextAVTransportURI, so a stream
-    # per queue item tears the transport down at every track boundary: a short gap. One
-    # continuous flow stream, relayed by the host to every room in the zone, is gapless - in
-    # groups too. Switched off, each item plays as its own stream: a gap between tracks, but
-    # the Raumfeld app then shows each track's own elapsed time and duration.
-    ConfigEntry.from_dict({**CONF_ENTRY_FLOW_MODE.to_dict(), "default_value": True}),
-    # No fixed content length entry. The host's stream relay reconnects and replays the
-    # stream from the start whenever the response carries a finite Content-Length
-    # (measured); a chunked response carries none, so the host relays the flow as one
-    # continuous connection.
-    # ICY on by default. The stream never changes - it is one flow for the whole queue - so
-    # the ICY StreamTitle, which the host parses out of the relayed stream, is how the
-    # Raumfeld app follows the title of each track. "basic" rather than "full": the cover
-    # link "full" adds (StreamURL) is not used by the Raumfeld app, and "full" writes the
-    # stream in large blocks that a zone can run dry on at a track change.
-    ConfigEntry.from_dict({**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "default_value": "basic"}),
+    # The player does not set `requires_content_length`. The host's stream relay reconnects
+    # and replays the stream from the start whenever the response carries a finite
+    # Content-Length (measured, on a stream that answers no ranges); a chunked response
+    # carries none, so the host relays the flow as one continuous connection. With flow mode
+    # off, a single track in WAV or MP3 is a file (`fetches_files`): it declares its length
+    # and answers ranges. Whether the relay plays such a file through is not verified on a
+    # device.
     # Sample rates, a choice per room. Up to 24-bit/96kHz plays on every model seen so far;
     # 176.4 and 192 kHz play on some (the One S) and drop out on others (a 1st generation
     # One M, and a Connector and Stereo Cubes in one setup). No renderer tells which

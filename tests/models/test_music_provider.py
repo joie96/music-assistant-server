@@ -7,6 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.enums import MediaType, ProviderFeature, ProviderType
 from music_assistant_models.media_items import BrowseFolder
 from music_assistant_models.player_queue import PlayerQueue
@@ -15,6 +16,7 @@ import music_assistant.models.music_provider as music_provider_mod
 from music_assistant.models.music_provider import (
     DEFAULT_MAX_CONCURRENT_STREAMS,
     MusicProvider,
+    ProviderPlayingElsewhereError,
     ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
@@ -104,6 +106,22 @@ async def test_browse_root_library_folders_play_only_tracks() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("provider_cls", "every"),
+    [(_StreamingProvider, 24), (_NonStreamingProvider, 12)],
+    ids=["streaming", "local"],
+)
+def test_default_library_sync_schedule_follows_provider_kind(
+    provider_cls: type[MusicProvider], every: int
+) -> None:
+    """A streaming provider syncs its library daily by default, a local library twice a day."""
+    provider = _make_provider(provider_cls)
+
+    assert provider.get_default_library_sync_schedule(MediaType.TRACK) == TaskSchedule.hourly(
+        every=every
+    )
+
+
 def test_streaming_provider_has_conservative_default() -> None:
     """Unknown streaming providers default to five concurrent sources."""
     provider = _make_provider(_StreamingProvider)
@@ -142,10 +160,10 @@ def test_a_held_stream_slot_names_the_player_and_stays_a_capacity_error() -> Non
     """The refusal tells the user and the client which player holds the slot."""
     provider = _make_provider(_SingleStreamProvider)
     holder = PlayerQueue(
-        queue_id="kitchen", active=True, display_name="Kitchen", available=True, items=1
+        queue_id="queue_of_kitchen", active=True, display_name="Kitchen", available=True, items=1
     )
 
-    err = ProviderStreamHeldError(provider, holder)
+    err = ProviderStreamHeldError(provider, holder, "kitchen")
 
     assert isinstance(err, ProviderStreamLimitError)
     assert err.error_code == 29
@@ -159,6 +177,29 @@ def test_a_held_stream_slot_names_the_player_and_stays_a_capacity_error() -> Non
     }
     assert err.provider_instance == "test_provider--1"
     assert err.limit == 1
+
+
+def test_an_account_playing_elsewhere_names_the_device_and_stays_a_capacity_error() -> None:
+    """The refusal names the device outside Music Assistant, and no player to stop."""
+    provider = _make_provider(_SingleStreamProvider)
+
+    err = ProviderPlayingElsewhereError(provider, "Phone")
+
+    assert isinstance(err, ProviderStreamLimitError)
+    assert not isinstance(err, ProviderStreamHeldError)
+    assert str(err) == "Test Provider is already playing on Phone"
+    assert err.translation_key == "provider_stream_held"
+    assert err.translation_args == ["Test Provider", "Phone"]
+    assert err.data is None
+    assert err.provider_instance == "test_provider--1"
+    assert err.limit == 1
+
+
+async def test_a_provider_knows_of_no_playback_elsewhere_by_default() -> None:
+    """A provider that does not tell where its account plays never holds a stream back."""
+    provider = _make_provider(_SingleStreamProvider)
+
+    assert await provider.playing_elsewhere(alternative_available=True) is None
 
 
 async def test_stream_slot_is_granted_once_released() -> None:

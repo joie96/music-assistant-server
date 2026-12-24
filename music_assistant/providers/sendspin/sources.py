@@ -42,12 +42,17 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.helpers import create_uri
 from music_assistant_models.media_items import AudioFormat, AudioSource, ProviderMapping
-from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
+from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_ALLOW_AUDIO_ANALYSIS
 from music_assistant.helpers.player import get_available_player
 
-from .constants import CONF_SOURCE_AUTOSTART_TARGET, SOURCE_AUTOSTART_OFF
+from .constants import (
+    CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_NAME,
+    DEFAULT_SOURCE_NAME,
+    SOURCE_AUTOSTART_OFF,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -76,6 +81,10 @@ OUTPUT_FORMAT = AudioFormat(
     bit_depth=24,
     channels=2,
 )
+
+# FFmpeg layout names for the FLAC channel order Sendspin audio wider than stereo uses.
+# Left unnamed, FFmpeg reads 3 and 4 channels in another order.
+FLAC_ORDER_CHANNEL_LAYOUTS = {3: "3.0", 4: "quad", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}
 
 # Source audio the clock bridge buffers before playback starts, to absorb network jitter.
 TARGET_LATENCY_MS = 500
@@ -185,9 +194,15 @@ class SendspinSources:
             self._refresh_player_listing(client_id)
 
     async def get_audio_sources(self) -> list[AudioSource]:
-        """Return one AudioSource per connected source client or approved held input."""
+        """
+        Return one AudioSource per connected source client or approved held input.
+
+        None for a client whose player the user disabled, or whose Sendspin output is off.
+        """
         sources: list[AudioSource] = []
         for client in self.provider.server_api.clients:
+            if not self.mass.players.wants_protocol(client.client_id):
+                continue
             if client.is_connected:
                 if self._get_source_role(client) is None:
                     continue
@@ -208,6 +223,7 @@ class SendspinSources:
             or client.connection is None
             or self._get_source_role(client) is None
             or "player" not in {role_family(role_id) for role_id in client.negotiated_role_ids}
+            or not self.mass.players.wants_protocol(player_id)
         ):
             return []
         return [self._audio_source(client)]
@@ -218,7 +234,7 @@ class SendspinSources:
 
         Side-effect-free: streaming is requested from the client in
         on_source_selected, which the streams controller fires before this
-        method on the actual stream request (never on queue preload). Waits
+        method on every stream request. Waits
         for the selected source's first audio to declare its own format.
         """
         client = self._get_client(item_id)
@@ -231,13 +247,14 @@ class SendspinSources:
                 async with asyncio.timeout(COLD_START_TIMEOUT_S):
                     await session.pcm_received.wait()
             audio_format = session.output_format or OUTPUT_FORMAT
+        layout = FLAC_ORDER_CHANNEL_LAYOUTS.get(audio_format.channels)
         return StreamDetails(
             provider=self.provider.instance_id,
             item_id=item_id,
             audio_format=audio_format,
             media_type=media_type,
             stream_type=StreamType.CUSTOM,
-            stream_metadata=StreamMetadata(title=self._source_name(item_id)),
+            extra_input_args=["-channel_layout", layout] if layout else [],
         )
 
     async def on_source_selected(
@@ -262,7 +279,7 @@ class SendspinSources:
                 if state.suppressed_autostart_claim == (owner_player_id, queue_session_id):
                     raise RuntimeError("Superseded autostart stream request")
                 autostart_queue_id = state.autostart_queue_id
-                if autostart_queue_id == owner_player_id:
+                if autostart_queue_id == self.mass.player_queues.queue_id_for(owner_player_id):
                     state.autostart_queue_id = None
                     state.autostart_queue_session_id = None
                     self._cancel_pending_autostart(source_id, cancel_running=False)
@@ -271,12 +288,14 @@ class SendspinSources:
                     if autostart_queue_id is not None:
                         autostart_session_id = (
                             state.autostart_queue_session_id
-                            or self._player_session_id(autostart_queue_id)
+                            or self._player_session_id(
+                                self.mass.player_queues.player_id_for(autostart_queue_id)
+                            )
                         )
                         state.autostart_queue_id = None
                         state.autostart_queue_session_id = None
                         state.suppressed_autostart_claim = (
-                            autostart_queue_id,
+                            self.mass.player_queues.player_id_for(autostart_queue_id),
                             autostart_session_id,
                         )
                     self._cancel_pending_autostart(source_id)
@@ -286,7 +305,7 @@ class SendspinSources:
                             # the player, so stopping the queue would leave the source
                             # published on it while resetting the queue we are preserving
                             await self.mass.players.deselect_source(
-                                autostart_queue_id,
+                                self.mass.player_queues.player_id_for(autostart_queue_id),
                                 provider_instance_id=self.provider.instance_id,
                                 source_id=source_id,
                                 playback_session_id=autostart_session_id,
@@ -294,7 +313,7 @@ class SendspinSources:
                         except (KeyError, PlayerCommandFailed, PlayerUnavailableError) as err:
                             self.logger.debug(
                                 "Failed to release autostart player %s: %s",
-                                autostart_queue_id,
+                                self.mass.player_queues.player_id_for(autostart_queue_id),
                                 err,
                             )
                 # Keep the running bridge when renderers reopen the URL for the same queue.
@@ -357,7 +376,7 @@ class SendspinSources:
         the client's drifting capture stream to it and pads silence on underrun,
         so the stream keeps playing through gaps (an unplugged line-in is silent,
         not stopped) until SOURCE_TIMEOUT_S passes without source audio. Pulling at
-        the output rate here makes the controller's own realtime pacer a no-op.
+        the output rate here holds the stream to playback speed.
         """
         session = self._get_session(streamdetails.item_id)
         if session is None:
@@ -403,6 +422,23 @@ class SendspinSources:
                 # point would fabricate silence into the timeline, so re-anchor instead.
                 next_deadline = loop.time()
 
+    def on_player_config_updated(self, player_id: str) -> None:
+        """
+        Let the input of a player that is playing follow the saved config of that player.
+
+        A device that only captures names its input after its player, which has published
+        its new name by the time the saved config is announced.
+
+        :param player_id: ID of the player whose config was saved.
+        """
+        for client_id, state in self._clients.items():
+            if (
+                state.session is not None
+                and (player := self._client_player(client_id)) is not None
+                and player.player_id == player_id
+            ):
+                self.on_client_config_updated(client_id)
+
     def on_client_config_updated(self, client_id: str) -> None:
         """
         Let the input of a client that is playing follow its changed settings.
@@ -414,7 +450,7 @@ class SendspinSources:
         ) is None:
             return
         # the session publishes the source it was selected with, so hand it the new one
-        self.mass.players.refresh_source(session.owner_player_id, self._audio_source(client))
+        self.mass.players.audio_sources.refresh(session.owner_player_id, self._audio_source(client))
 
     def _get_client(self, client_id: str) -> SendspinClient | None:
         return self.provider.server_api.get_client(client_id)
@@ -425,6 +461,7 @@ class SendspinSources:
         return cast("SourceV1Role", roles[0]) if roles else None
 
     def _audio_source(self, client: SendspinClient) -> AudioSource:
+        player = self._client_player(client.client_id)
         return AudioSource(
             item_id=client.client_id,
             provider=self.provider.instance_id,
@@ -447,6 +484,9 @@ class SendspinSources:
             allow_audio_analysis=self._protocol_config_value(
                 client.client_id, CONF_ALLOW_AUDIO_ANALYSIS, True
             ),
+            # the player the client's protocol is attached to, as after an unlink the protocol
+            # keeps the id of its former player; the protocol itself while it is on no player
+            owner_player_id=player.player_id if player is not None else client.client_id,
         )
 
     def _protocol_config_value[T: ConfigValueType](self, client_id: str, key: str, default: T) -> T:
@@ -473,7 +513,7 @@ class SendspinSources:
         store = self.provider.server_api.pairing_store
         if await store.record_by_client_id(client.client_id) is not None:
             return True
-        trusted = await store.trusted_unpaired(client.client_id)
+        trusted = await store.unpaired_approval(client.client_id)
         return trusted is not None and "source" in trusted.approved_roles
 
     def _request_reclaim(self, client_id: str, playback_session_id: str | None) -> bool:
@@ -644,7 +684,9 @@ class SendspinSources:
             await self.mass.player_queues.play_media(queue_id, uri, option=QueueOption.PLAY)
             completed = True
             if self._clients.get(client_id) is state and state.autostart_queue_id == queue_id:
-                state.autostart_queue_session_id = self._player_session_id(queue_id)
+                state.autostart_queue_session_id = self._player_session_id(
+                    self.mass.player_queues.player_id_for(queue_id)
+                )
         finally:
             if (
                 not completed
@@ -685,12 +727,17 @@ class SendspinSources:
 
         :param player_id: The player to read the session of.
         """
-        if (session := self.mass.players.get_audio_source_session(player_id)) is not None:
+        if (session := self.mass.players.audio_sources.get(player_id)) is not None:
             return session.playback_session_id
-        return self.mass.player_queues.queue_data(player_id).session_id
+        return self.mass.player_queues.queue_data(
+            self.mass.player_queues.queue_id_for(player_id)
+        ).session_id
 
     async def _resolve_autostart_target(self, client_id: str) -> tuple[str, str] | None:
         """Return the queue id and source uri to autostart, if the source is configured."""
+        # the client of a disabled player offers no source to start
+        if not self.mass.players.wants_protocol(client_id):
+            return None
         target_player_id = self._protocol_config_value(
             client_id, CONF_SOURCE_AUTOSTART_TARGET, SOURCE_AUTOSTART_OFF
         )
@@ -713,7 +760,9 @@ class SendspinSources:
         target_id = (
             queue.queue_id
             if queue
-            else (player.synced_to or player.active_group or player.player_id)
+            else self.mass.player_queues.queue_id_for(
+                player.synced_to or player.active_group or player.player_id
+            )
         )
         return target_id, create_uri(MediaType.AUDIO_SOURCE, self.provider.instance_id, client_id)
 
@@ -817,7 +866,17 @@ class SendspinSources:
             self.mass.cancel_task(task_id)
 
     def _source_name(self, client_id: str) -> str:
-        return f"{self.provider.name} ({self._device_name(client_id)})"
+        """Return the name of the input, or that of its player for a device that only captures."""
+        return self._input_name(client_id) or self._device_name(client_id)
+
+    def _input_name(self, client_id: str) -> str | None:
+        """Return the name the user gave the input, or None for a device that only captures."""
+        client = self._get_client(client_id)
+        if client is None or "player" not in {
+            role_family(role_id) for role_id in client.negotiated_role_ids
+        }:
+            return None
+        return self._protocol_config_value(client_id, CONF_SOURCE_NAME, DEFAULT_SOURCE_NAME)
 
     def _device_name(self, client_id: str) -> str:
         """Return the name of the player the user sees for this client."""
