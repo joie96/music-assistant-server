@@ -135,7 +135,8 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   (`move_playing_queue`): the queue keeps its session, play state and position, and the source's
   new queue is idle. Within `changing_hands` neither queue follows a report of any player, so the
   stop of the player that steps out never reaches the moved queue; at the end each follows its
-  player again.
+  player again. A room correction session holds the queue of its player the same way while a test
+  signal plays, which the queue would take for its own item.
 - **Active means active-source.** A queue is considered active only when the player's active source
   is this queue's id (or none); when inactive with no prior state it is forced idle.
 - **Transitioning queues are skipped.** While a `queue_id` is marked as transitioning, incoming
@@ -342,8 +343,8 @@ when the player moved on in the meantime, the index follows that item to where i
 
 A next or previous moves the queue's current item at once, so clients show the new item, and
 plays it after a one-second debounce, so a burst of presses plays only the last one. The queue
-ignores its player's updates until then, and a play action that starts meanwhile drops the
-pending step.
+ignores its player's updates until then. Media that starts to play meanwhile drops the pending
+step; media that is only enqueued (*add*, *next*, *replace next*) leaves it in place.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
@@ -485,6 +486,11 @@ item once the current one ended. Warming the *next track's* audio buffer is not 
 enqueue path — it is triggered by the Streams Controller near the end of the streamed track, or
 once a realtime source delivered all of its audio, via a callback into the queue controller, and
 always targets the item after the streamed one.
+
+Loading the next item marks each item that fails as unavailable and tries the one after it;
+looking up the next item passes over unavailable items. Both stop `_NEXT_ITEM_LOOKAHEAD` items after
+the current one, so the handover finds the item the load settled on. A handover that finds no
+playable item after the current one hands nothing over and logs why.
 
 A player that can replace the next item it was handed (`replaces_enqueued_media` in the players
 controller) keeps it replaceable until `NEXT_ITEM_REPLACE_MARGIN` seconds before it plays, unless
