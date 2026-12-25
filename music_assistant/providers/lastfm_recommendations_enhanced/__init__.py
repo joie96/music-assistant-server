@@ -403,20 +403,24 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         self.logger.debug("Last.fm folder build skipped reason=unknown_folder")
         return UniqueList()
 
-    async def _build_seasonal_folder(
-        self,
-        collections: LastFMCollections,
-        playlists: dict[str, tuple[Playlist, list[Track]]],
-    ) -> RecommendationFolder:
-        """Build each active season's main mix and shuffled subtags within its quota."""
+    async def _create_seasonal_folder(self) -> RecommendationFolder:
+        """Create the localized seasonal folder before resolving its playlists."""
         texts = await self._get_media_texts("recommendations")
         text = texts[SEASONAL_PLAYLIST_FOLDER]
-        folder = RecommendationFolder(
+        return RecommendationFolder(
             item_id=SEASONAL_PLAYLIST_FOLDER,
             provider=self.instance_id,
             name=text["name"],
             subtitle=text["subtitle"],
         )
+
+    async def _build_seasonal_folder(
+        self,
+        folder: RecommendationFolder,
+        collections: LastFMCollections,
+        playlists: dict[str, tuple[Playlist, list[Track]]],
+    ) -> None:
+        """Build each active season's main mix and shuffled subtags within its quota."""
         groups = collections.get_seasonal_playlist_groups()
         providers = self.mass.music.get_unique_providers()
         seen_sources: set[tuple[str, str]] = set()
@@ -458,7 +462,6 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
                 )
                 playlists[recipe.item_id] = (playlist, tracks)
                 folder.items.append(playlist)
-        return folder
 
     async def _get_seasonal_source_tracks(
         self, tag: str, providers: list[str], seen_sources: set[tuple[str, str]]
@@ -548,7 +551,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         resolution_state: ResolutionState,
         user_id: str,
     ) -> int:
-        """Publish each complete folder without discarding another folder's usable results."""
+        """Publish usable results and fall back only when a folder produces none."""
         published = (
             {folder.item_id: folder for folder in self._recommendation_folders}
             if self._recommendation_user_id == user_id
@@ -569,37 +572,52 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             staged: dict[str, tuple[Playlist, list[Track]]] = {}
             resolution_state.has_incomplete_searches = False
             failure: Exception | None = None
-            if candidate is None:
-                self.logger.debug("Last.fm folder build started folder=%s", folder_id)
+            folder = candidate
             try:
-                if candidate is None:
-                    folder = await self._build_seasonal_folder(seasonal_collections, staged)
+                if folder is None:
+                    self.logger.debug("Last.fm folder build started folder=%s", folder_id)
+                    folder = await self._create_seasonal_folder()
+                    await self._build_seasonal_folder(folder, seasonal_collections, staged)
                 else:
-                    folder = candidate
                     self.logger.info("Last.fm folder build started folder=%s", folder_id)
                     await self._prepare_folder_playlists(
                         folder, collections, discovery, genre_profile, staged
                     )
             except Exception as err:  # noqa: BLE001
                 failure = err
-            else:
-                if resolution_state.has_incomplete_searches:
-                    failure = ResourceTemporarilyUnavailable("Music source resolution incomplete")
+            if self._is_unloading:
+                return failed_count
+            playable_ids = {item_id for item_id, (_playlist, tracks) in staged.items() if tracks}
+            usable_items = (
+                UniqueList(
+                    item
+                    for item in folder.items
+                    if not isinstance(item, Playlist) or item.item_id in playable_ids
+                )
+                if folder is not None
+                else UniqueList()
+            )
+            if not usable_items and resolution_state.has_incomplete_searches and failure is None:
+                failure = ResourceTemporarilyUnavailable("Music source resolution incomplete")
             if failure is not None:
                 self._record_folder_failure(
                     folder_id,
                     failure,
-                    folder_id in published,
+                    "published_partial"
+                    if usable_items
+                    else "retained_previous"
+                    if folder_id in published
+                    else "omitted",
                     perf_counter() - started,
                 )
                 failed_count += 1
+            if folder is None or (
+                not usable_items
+                and (failure is not None or folder_id in published or candidate is None)
+            ):
                 continue
-            if self._is_unloading:
-                return failed_count
-            if candidate is None and not folder.items:
-                if published.pop(folder_id, None) is not None:
-                    self._publish_folders(user_id, order, published, staged)
-                continue
+            if usable_items:
+                folder.items = usable_items
             published[folder_id] = folder
             self._publish_folders(user_id, order, published, staged)
             self.logger.info(
@@ -622,7 +640,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         self,
         folder_id: str,
         err: Exception,
-        retained_previous: bool,
+        action: str,
         elapsed: float,
     ) -> None:
         """Report the failing folder without logging exception values from external sources."""
@@ -631,7 +649,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             "Last.fm folder build failed folder=%s error_type=%s action=%s elapsed=%.3fs",
             folder_id,
             error_type,
-            "retained_previous" if retained_previous else "omitted",
+            action,
             elapsed,
         )
         if err.__traceback__ is not None and self.logger.isEnabledFor(logging.DEBUG):

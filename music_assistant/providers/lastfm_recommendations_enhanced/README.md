@@ -19,8 +19,9 @@ favorites, and listening history are not modified.
 
 - Recommendations are built 20 seconds after startup and then refreshed in the
   background every 24 hours. Each row and its playlists become available as soon
-  as that row has finished building. A failed or incomplete row keeps its previous
-  result for the same user, if available, without blocking other rows. Failed
+  as that row has finished building. A row with at least one usable new item replaces
+  its previous result, even if some lookups fail. An empty result keeps the previous
+  row for the same user, if available. A playlist counts only if it has tracks. Failed
   rows are tried again at the next regular refresh, not on a separate timer.
   Random selections are made only during a build or refresh, not when you open a list.
 - Results include only media that can be resolved through visible MA music sources.

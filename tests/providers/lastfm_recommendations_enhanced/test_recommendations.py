@@ -18,6 +18,7 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import (
+    Album,
     Artist,
     ItemMapping,
     MediaItemImage,
@@ -244,7 +245,8 @@ async def test_seasonal_folder_replaces_empty_subtags_with_generated_mixes(
     monkeypatch.setattr(provider, "_set_playlist_cover", cover)
     snapshot: dict[str, tuple[Playlist, list[Track]]] = {}
 
-    folder = await provider._build_seasonal_folder(collections, snapshot)
+    folder = await provider._create_seasonal_folder()
+    await provider._build_seasonal_folder(folder, collections, snapshot)
 
     assert folder.item_id == SEASONAL_PLAYLIST_FOLDER
     collections.get_playlist_tracks.assert_awaited_once_with("mix-0")
@@ -300,7 +302,8 @@ async def test_seasonal_folder_reserves_two_slots_for_base_season(
     monkeypatch.setattr(provider, "_set_playlist_cover", covers)
     snapshot: dict[str, tuple[Playlist, list[Track]]] = {}
 
-    folder = await provider._build_seasonal_folder(collections, snapshot)
+    folder = await provider._create_seasonal_folder()
+    await provider._build_seasonal_folder(folder, collections, snapshot)
 
     expected = [*primary[:10], secondary[0], secondary[2]]
     assert [item.item_id for item in folder.items] == [recipe.item_id for recipe in expected]
@@ -1420,15 +1423,17 @@ async def test_refresh_builds_dynamic_genres_from_unmapped_streaming_artist(
 
 
 @pytest.mark.parametrize("same_user", [True, False])
+@pytest.mark.parametrize("has_playable_result", [True, False])
 @pytest.mark.parametrize("error_type", [InvalidDataError, TimeoutError, TypeError])
 async def test_failed_folder_preserves_other_folders_and_only_same_user_fallback(
     provider: LastFMRecommendationsEnhancedProvider,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     same_user: bool,
+    has_playable_result: bool,
     error_type: type[Exception],
 ) -> None:
-    """Publish completed folders and keep partially prepared playlists out of the result."""
+    """Publish only playable partial results and otherwise fall back for the same user."""
     provider.mass.webserver.auth.get_user = AsyncMock(
         return_value=Mock(user_id="DEBUG", enabled=True)
     )
@@ -1473,6 +1478,10 @@ async def test_failed_folder_preserves_other_folders_and_only_same_user_fallback
                 }
                 assert await provider.get_playlist(first.item_id) == first
             raise error_type() if error_type is TimeoutError else error_type("private payload")
+        if item_id == staged.item_id and has_playable_result:
+            return [
+                Track(item_id="track", provider="library", name="Track", provider_mappings=set())
+            ]
         return []
 
     monkeypatch.setattr(
@@ -1483,14 +1492,22 @@ async def test_failed_folder_preserves_other_folders_and_only_same_user_fallback
 
     await provider._refresh_recommendations()
 
-    expected_folders = [candidates[0], previous, candidates[2]] if same_user else candidates[::2]
+    expected_folders = candidates[::2]
     expected_playlists = {first.item_id, last.item_id}
-    if same_user:
+    action = "omitted"
+    if has_playable_result:
+        expected_folders.insert(1, candidates[1])
+        expected_playlists.add(staged.item_id)
+        assert candidates[1].items == [staged]
+        action = "published_partial"
+    elif same_user:
+        expected_folders.insert(1, previous)
         expected_playlists.add(previous_playlist.item_id)
+        action = "retained_previous"
     assert provider._recommendation_folders == expected_folders
     assert set(provider._resolved_virtual_playlists) == expected_playlists
     assert f"folder={bad_folder_id} error_type={error_type.__name__}" in caplog.text
-    assert f"action={'retained_previous' if same_user else 'omitted'}" in caplog.text
+    assert f"action={action}" in caplog.text
     assert "failed_folders=1" in caplog.text
     assert "private payload" not in caplog.text
     provider.mass.tasks.add_task_failure.assert_called_once_with(
@@ -1637,28 +1654,61 @@ async def test_unload_cancels_startup_and_waits_for_refresh(
     provider.mass.statistics.get_top_items.assert_not_awaited()
 
 
-async def test_incomplete_resolution_waits_for_next_regular_refresh(
+@pytest.mark.parametrize(
+    ("folder_id", "item_type"),
+    [
+        ("global_top_tracks", Track),
+        ("global_top_artists", Artist),
+        ("de_popular_artist_albums", Album),
+    ],
+)
+@pytest.mark.parametrize("has_resolved_item", [True, False])
+@pytest.mark.parametrize("has_incomplete_searches", [True, False])
+async def test_refresh_replaces_previous_folder_only_with_usable_results(
     provider: LastFMRecommendationsEnhancedProvider,
+    folder_id: str,
+    item_type: type[Album | Artist | Track],
+    has_resolved_item: bool,
+    has_incomplete_searches: bool,
 ) -> None:
-    """Defer only the incomplete row without scheduling an extra refresh."""
+    """A single resolved item replaces the old row regardless of lookup failures."""
     provider.mass.webserver.auth.get_user = AsyncMock(
         return_value=Mock(user_id="DEBUG", enabled=True)
     )
     provider.api = Mock(get_items=AsyncMock(return_value=[]))
     incomplete, complete = [
-        RecommendationFolder(item_id=folder_id, provider=provider.instance_id, name=folder_id)
-        for folder_id in ("global_top_tracks", "global_top_artists")
+        RecommendationFolder(item_id=row_id, provider=provider.instance_id, name=row_id)
+        for row_id in (folder_id, "de_top_artists")
     ]
+    previous = RecommendationFolder(item_id=folder_id, provider=provider.instance_id, name="Old")
+    provider._recommendation_folders = [previous]
+    provider._recommendation_user_id = "DEBUG"
     provider._get_recommendation_folders = AsyncMock(return_value=[incomplete, complete])
+    resolved_item = item_type(
+        item_id="resolved", provider="library", name="Resolved", provider_mappings=set()
+    )
 
     async def build(folder_id: str, *, discovery: LastFMDiscovery, **_kwargs: object) -> UniqueList:
         if folder_id == incomplete.item_id:
-            discovery.state.has_incomplete_searches = True
+            discovery.state.has_incomplete_searches = has_incomplete_searches
+            if has_resolved_item:
+                return UniqueList([resolved_item])
         return UniqueList()
 
     provider._build_recommendation_items = AsyncMock(side_effect=build)
     await provider._refresh_recommendations()
-    assert provider._recommendation_folders == [complete]
+    published, other = provider._recommendation_folders
+    assert published is (incomplete if has_resolved_item else previous)
+    assert other is complete
+    if has_resolved_item:
+        assert published.items == [resolved_item]
+    if has_incomplete_searches and not has_resolved_item:
+        provider.mass.tasks.add_task_failure.assert_called_once_with(
+            f"{REFRESH_TASK_ID}_{provider.instance_id}",
+            f"{folder_id}: ResourceTemporarilyUnavailable",
+        )
+    else:
+        provider.mass.tasks.add_task_failure.assert_not_called()
     assert not provider._resolved_virtual_playlists
     provider.mass.call_later.assert_not_called()
     provider.mass.tasks.run_task.assert_not_called()
