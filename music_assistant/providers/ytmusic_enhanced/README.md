@@ -17,6 +17,8 @@ Only publicly accessible content is available. Personal library synchronization,
 private playlists, private uploads, account mixes and YouTube likes/playlist
 editing are not supported. Home recommendations are anonymous, not personalized.
 You can still manage public items in Music Assistant's own library.
+Playlist tracks without a usable title use their video ID as the display name.
+Entries without a usable video ID are skipped without interrupting the playlist.
 
 Anonymous playback is not guaranteed for every video or network: YouTube may
 require sign-in, age verification or additional verification. Such restrictions

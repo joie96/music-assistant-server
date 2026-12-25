@@ -140,6 +140,10 @@ class _AudioRequest:
     is_waiting: bool = True
 
 
+class _MissingTrackArtistsError(InvalidDataError):
+    """The track can be retried through its full metadata endpoint."""
+
+
 class _YtDlpLogger:
     """Route sanitized library output to MA; the provider owns failure severity."""
 
@@ -445,17 +449,24 @@ class YoutubeMusicEnhancedProvider(RecommendationPayloadMixin, MusicProvider):
         result = []
         # TODO: figure out how to handle paging in YTM
         for index, track_obj in enumerate(playlist_obj["tracks"], 1):
-            if track_obj["isAvailable"]:
-                # Playlist tracks sometimes do not have a valid artist id
-                # In that case, call the API for track details based on track id
+            await asyncio.sleep(0)
+            if not isinstance(track_obj, dict) or not track_obj.get("isAvailable"):
+                continue
+            try:
+                track = self._parse_track(track_obj)
+            except _MissingTrackArtistsError:
                 try:
-                    if track := self._parse_track(track_obj):
-                        track.position = index
-                        result.append(track)
-                except InvalidDataError:
-                    if track := await self.get_track(track_obj["videoId"]):
-                        track.position = index
-                        result.append(track)
+                    track = await self.get_track(track_obj["videoId"])
+                except InvalidDataError, MediaNotFoundError:
+                    self.logger.debug(
+                        "Skipping playlist entry at position %d: no track details", index
+                    )
+                    continue
+            except InvalidDataError as err:
+                self.logger.debug("Skipping playlist entry at position %d: %s", index, err)
+                continue
+            track.position = index
+            result.append(track)
         # YTM doesn't seem to support paging so we ignore offset and limit
         return result
 
@@ -870,11 +881,15 @@ class YoutubeMusicEnhancedProvider(RecommendationPayloadMixin, MusicProvider):
 
     def _parse_track(self, track_obj: dict[str, Any], track_number: int = 0) -> Track:
         """Parse a YT Track response to a Track model object."""
-        if not track_obj.get("videoId"):
-            msg = "Track is missing videoId"
+        track_id = track_obj.get("videoId")
+        if not isinstance(track_id, str) or not track_id.strip():
+            msg = "Track is missing a valid videoId"
             raise InvalidDataError(msg)
-        track_id = str(track_obj["videoId"])
-        name, version = parse_title_and_version(track_obj["title"])
+        title = track_obj.get("title")
+        if isinstance(title, str) and title.strip():
+            name, version = parse_title_and_version(title)
+        else:
+            name, version = track_id, ""
         track = Track(
             item_id=track_id,
             provider=self.instance_id,
@@ -908,7 +923,7 @@ class YoutubeMusicEnhancedProvider(RecommendationPayloadMixin, MusicProvider):
         # guard that track has valid artists
         if not track.artists:
             msg = "Track is missing artists"
-            raise InvalidDataError(msg)
+            raise _MissingTrackArtistsError(msg)
         if track_obj.get("thumbnails"):
             track.metadata.images = self._parse_thumbnails(track_obj["thumbnails"])
         if (

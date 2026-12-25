@@ -5,6 +5,7 @@ import logging
 import threading
 from collections.abc import AsyncGenerator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from inspect import unwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self, cast
@@ -13,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yt_dlp
 from music_assistant_models.enums import MediaType, ProviderFeature, StreamType
-from music_assistant_models.errors import UnplayableMediaError
+from music_assistant_models.errors import MediaNotFoundError, UnplayableMediaError
 from music_assistant_models.media_items import ItemMapping, ProviderMapping, Track
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
@@ -298,6 +299,57 @@ async def test_public_playlist_keeps_its_identity(
     assert playlist.is_editable is False
     assert "checksum" not in payload
     assert next(iter(playlist.provider_mappings)).item_id == "PLpublic"
+
+
+@pytest.mark.parametrize("title_fields", [{}, {"title": None}, {"title": 123}, {"title": " "}])
+def test_track_parser_uses_video_id_for_invalid_titles(
+    provider: YoutubeMusicEnhancedProvider, title_fields: dict[str, object]
+) -> None:
+    """Keep otherwise valid tracks without passing invalid titles to the version parser."""
+    track = provider._parse_track(
+        {"videoId": "abcdefghijk", "artists": [{"id": "artist", "name": "Artist"}], **title_fields}
+    )
+    assert track.name == track.item_id == "abcdefghijk"
+    assert track.version == ""
+
+
+@pytest.mark.parametrize("has_track_details", [True, False])
+async def test_playlist_keeps_untitled_tracks_and_recovers_missing_artists(
+    provider: YoutubeMusicEnhancedProvider, has_track_details: bool
+) -> None:
+    """Keep untitled tracks and only fetch details when artists are missing."""
+    valid = {"isAvailable": True, "artists": [{"id": "artist", "name": "Artist"}]}
+    recovered = provider._parse_track({**valid, "videoId": "recover", "title": "Recovered"})
+    payload = {
+        "tracks": [
+            {**valid, "videoId": "first", "title": "First (Live)"},
+            {**valid, "videoId": "untitled", "title": None},
+            None,
+            {"isAvailable": True, "videoId": "recover", "title": "Recovered"},
+            {**valid, "videoId": "last", "title": "Last"},
+        ]
+    }
+    detail_lookup = AsyncMock(
+        return_value=recovered, side_effect=None if has_track_details else MediaNotFoundError
+    )
+    with (
+        patch(
+            "music_assistant.providers.ytmusic_enhanced.get_playlist",
+            AsyncMock(return_value=payload),
+        ),
+        patch.object(provider, "get_track", detail_lookup),
+    ):
+        tracks = await unwrap(YoutubeMusicEnhancedProvider.get_playlist_tracks)(
+            provider, "PLpublic"
+        )
+
+    expected = [("first", 1), ("untitled", 2), ("last", 5)]
+    if has_track_details:
+        expected.insert(2, ("recover", 4))
+    assert [(track.item_id, track.position) for track in tracks] == expected
+    assert (tracks[0].name, tracks[0].version) == ("First", "Live")
+    assert tracks[1].name == "untitled"
+    detail_lookup.assert_awaited_once_with("recover")
 
 
 async def test_real_ytdlp_download_is_cached_and_seekable(
