@@ -9,7 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from aiohttp import ClientResponseError
-from music_assistant_models.errors import InvalidDataError, RateLimited
+from music_assistant_models.errors import (
+    InvalidDataError,
+    RateLimited,
+    ResourceTemporarilyUnavailable,
+)
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers import throttle_retry
@@ -405,6 +409,38 @@ async def test_global_tags_use_documented_envelope_and_shared_cache(
     with pytest.raises(InvalidDataError):
         await client.get_items("chart.getTopTags", {"country": "Germany"})
     session.get.assert_called_once()
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_http_timeout_is_retried_at_most_twice(
+    cached_client: tuple[LastFMAPIClient, MagicMock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    recovers: bool,
+) -> None:
+    """Retry only the read and cache it only if a retry returns valid data."""
+    client, session, cache = cached_client
+    sleep = AsyncMock()
+    monkeypatch.setattr(client_module, "sleep", sleep)
+    response = session.get.return_value.__aenter__.return_value
+    valid_data = {"toptracks": {"track": [{"name": "Song"}]}}
+    response.json.side_effect = [
+        TimeoutError(),
+        TimeoutError(),
+        valid_data if recovers else TimeoutError(),
+    ]
+
+    if recovers:
+        assert [
+            item.name for item in await client.get_items("artist.getTopTracks", {"artist": "Seed"})
+        ] == ["Song"]
+        cache.set.assert_awaited_once()
+    else:
+        with pytest.raises(ResourceTemporarilyUnavailable, match=r"Last\.fm request failed"):
+            await client.get_items("artist.getTopTracks", {"artist": "Seed"})
+        cache.set.assert_not_awaited()
+
+    assert session.get.call_count == 3
+    assert [entry.args[0] for entry in sleep.await_args_list] == [1, 2]
 
 
 async def test_non_object_response_is_retried_and_only_valid_data_is_cached(

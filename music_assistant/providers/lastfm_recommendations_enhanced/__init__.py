@@ -14,6 +14,7 @@ from pathlib import Path
 from random import getrandbits, sample, shuffle
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from traceback import walk_tb
 from typing import TYPE_CHECKING
 
 from aiohttp import ClientError
@@ -28,11 +29,9 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import (
     AuthenticationFailed,
-    InvalidDataError,
     MediaNotFoundError,
     MusicAssistantError,
     ProviderUnavailableError,
-    RateLimited,
     ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import (
@@ -55,7 +54,10 @@ from music_assistant.helpers.json import load_json_dict
 from music_assistant.helpers.security import is_safe_path
 from music_assistant.helpers.throttle_retry import RequestPriority, with_request_priority
 from music_assistant.models.plugin import PluginProvider
-from music_assistant.providers.lastfm_recommendations_enhanced.api_client import LastFMAPIClient
+from music_assistant.providers.lastfm_recommendations_enhanced.api_client import (
+    LastFMAPIClient,
+    retry_on_timeout,
+)
 from music_assistant.providers.lastfm_recommendations_enhanced.catalog import (
     EXTRA_FOLDERS,
     GENRE_FOLDER_FAMILIES,
@@ -82,7 +84,6 @@ from music_assistant.providers.lastfm_recommendations_enhanced.cover_art import 
 )
 from music_assistant.providers.lastfm_recommendations_enhanced.recommendations import (
     DISCOVERY_FOLDERS,
-    RESOLUTION_RETRY_DELAY,
     LastFMDiscovery,
     ResolutionState,
 )
@@ -170,7 +171,6 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         """Cancel startup and stop scheduled work before releasing prepared recommendations."""
         self._is_unloading = True
         self.mass.cancel_timer(f"{REFRESH_TASK_ID}_initial_{self.instance_id}")
-        self.mass.cancel_timer(f"{REFRESH_TASK_ID}_retry_{self.instance_id}")
         stopped = await self.mass.tasks.unregister_scheduled_task_and_wait(
             f"{REFRESH_TASK_ID}_{self.instance_id}", clear_persisted_state=is_removed
         )
@@ -464,8 +464,14 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         self, tag: str, providers: list[str], seen_sources: set[tuple[str, str]]
     ) -> list[Track]:
         """Use all playable tracks from a qualifying source among the top search hits."""
-        results = await self.mass.music.search(
-            tag, media_types=[MediaType.PLAYLIST], limit=SEASONAL_SOURCE_LIMIT, providers=providers
+        results = await retry_on_timeout(
+            partial(
+                self.mass.music.search,
+                tag,
+                media_types=[MediaType.PLAYLIST],
+                limit=SEASONAL_SOURCE_LIMIT,
+                providers=providers,
+            )
         )
         candidates = results.playlists[:SEASONAL_SOURCE_LIMIT]
         shuffle(candidates)
@@ -475,8 +481,10 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
                 continue
             seen_sources.add(key)
             try:
-                items = await self.mass.music.playlists.tracks(
-                    source.item_id, source.provider, limit=0
+                items = await retry_on_timeout(
+                    partial(
+                        self.mass.music.playlists.tracks, source.item_id, source.provider, limit=0
+                    )
                 )
             except MediaNotFoundError:
                 continue
@@ -493,7 +501,6 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         async with self._refresh_lock:
             if self._is_unloading:
                 return
-            self.mass.cancel_timer(f"{REFRESH_TASK_ID}_retry_{self.instance_id}")
             user_id = self.get_setup_value(CONF_RECOMMENDATION_USER_ID)
             if not isinstance(user_id, str) or not user_id.strip():
                 raise AuthenticationFailed("Select a Music Assistant user for recommendations")
@@ -511,7 +518,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
                         genre_profile, explore_genres=await collections.get_explore_genres()
                     )
                     candidates = await self._get_recommendation_folders(genre_profile=genre_profile)
-                    folders, playlists, failed_count = await self._prepare_refresh_folders(
+                    failed_count = await self._refresh_folders(
                         candidates, collections, genre_profile, resolution_state, user_id
                     )
             except MusicAssistantError as err:
@@ -520,101 +527,156 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
                     type(err).__name__,
                     perf_counter() - started,
                 )
-                if isinstance(err, RateLimited | ResourceTemporarilyUnavailable):
-                    self._schedule_refresh_retry(
-                        err.backoff_time if isinstance(err, RateLimited) else RESOLUTION_RETRY_DELAY
-                    )
                 raise
-            if resolution_state.retry_after:
-                self._schedule_refresh_retry(resolution_state.retry_after)
-            if resolution_state.has_incomplete_searches:
-                self.logger.warning("Last.fm refresh deferred: streaming resolution incomplete")
-                return
             if self._is_unloading:
                 return
-            retained_covers = {
-                image.path
-                for playlist, _tracks in self._resolved_virtual_playlists.values()
-                for image in playlist.metadata.images or ()
-            }
-            retained_covers.update(
-                image.path
-                for playlist, _tracks in playlists.values()
-                for image in playlist.metadata.images or ()
-            )
-            await self._remove_obsolete_covers(retained_covers)
-            if self._is_unloading:
-                return
-            self._recommendation_user_id = user_id
-            self._recommendation_folders = folders
-            self._resolved_virtual_playlists = playlists
             self.logger.log(
                 logging.WARNING if failed_count else logging.DEBUG,
                 "Last.fm recommendations published folders=%d playlists=%d "
                 "failed_folders=%d elapsed=%.3fs",
-                len(folders),
-                len(playlists),
+                len(self._recommendation_folders),
+                len(self._resolved_virtual_playlists),
                 failed_count,
                 perf_counter() - started,
             )
 
-    async def _prepare_refresh_folders(
+    async def _refresh_folders(
         self,
         candidates: list[RecommendationFolder],
         seasonal_collections: LastFMCollections,
         genre_profile: GenreProfile,
         resolution_state: ResolutionState,
         user_id: str,
-    ) -> tuple[list[RecommendationFolder], dict[str, tuple[Playlist, list[Track]]], int]:
-        """Keep failed folder writes out of the generation and reuse only same-user results."""
-        previous = (
+    ) -> int:
+        """Publish each complete folder without discarding another folder's usable results."""
+        published = (
             {folder.item_id: folder for folder in self._recommendation_folders}
             if self._recommendation_user_id == user_id
             else {}
         )
-        folders: list[RecommendationFolder] = []
-        playlists: dict[str, tuple[Playlist, list[Track]]] = {}
+        planned = [*(folder.item_id for folder in candidates), SEASONAL_PLAYLIST_FOLDER]
+        obsolete = published.keys() - set(planned)
+        order = [*planned, *(folder_id for folder_id in published if folder_id in obsolete)]
+        retained_covers = self._published_cover_paths()
         failed_count = 0
         discovery = LastFMDiscovery(self, state=resolution_state)
         collections = LastFMCollections(discovery, genre_profile=genre_profile)
         for candidate in [*candidates, None]:
+            if self._is_unloading:
+                return failed_count
             folder_id = candidate.item_id if candidate is not None else SEASONAL_PLAYLIST_FOLDER
             started = perf_counter()
             staged: dict[str, tuple[Playlist, list[Track]]] = {}
+            resolution_state.has_incomplete_searches = False
+            failure: Exception | None = None
+            if candidate is None:
+                self.logger.debug("Last.fm folder build started folder=%s", folder_id)
             try:
                 if candidate is None:
                     folder = await self._build_seasonal_folder(seasonal_collections, staged)
-                    if not folder.items:
-                        continue
                 else:
                     folder = candidate
-                    with self._log_folder_build(folder, playlists, staged):
-                        await self._prepare_folder_playlists(
-                            folder, collections, discovery, genre_profile, playlists, staged
-                        )
-            except MusicAssistantError as err:
-                can_continue = isinstance(err, InvalidDataError)
-                fallback = previous.get(folder_id) if can_continue else None
-                self.logger.warning(
-                    "Last.fm folder build failed folder=%s error_type=%s action=%s elapsed=%.3fs",
+                    self.logger.info("Last.fm folder build started folder=%s", folder_id)
+                    await self._prepare_folder_playlists(
+                        folder, collections, discovery, genre_profile, staged
+                    )
+            except Exception as err:  # noqa: BLE001
+                failure = err
+            else:
+                if resolution_state.has_incomplete_searches:
+                    failure = ResourceTemporarilyUnavailable("Music source resolution incomplete")
+            if failure is not None:
+                self._record_folder_failure(
                     folder_id,
-                    type(err).__name__,
-                    "retained_previous" if fallback else "omitted" if can_continue else "aborted",
+                    failure,
+                    folder_id in published,
                     perf_counter() - started,
                 )
-                if not can_continue:
-                    raise
                 failed_count += 1
-                if fallback is not None:
-                    folders.append(fallback)
-                    for item in fallback.items:
-                        if isinstance(item, Playlist) and item.provider == self.instance_id:
-                            if entry := self._resolved_virtual_playlists.get(item.item_id):
-                                playlists[item.item_id] = entry
                 continue
-            folders.append(folder)
-            playlists.update(staged)
-        return folders, playlists, failed_count
+            if self._is_unloading:
+                return failed_count
+            if candidate is None and not folder.items:
+                if published.pop(folder_id, None) is not None:
+                    self._publish_folders(user_id, order, published, staged)
+                continue
+            published[folder_id] = folder
+            self._publish_folders(user_id, order, published, staged)
+            self.logger.info(
+                "Last.fm folder build completed folder=%s items=%d "
+                "playlists=%d playlist_tracks=%d elapsed=%.3fs",
+                folder_id,
+                len(folder.items),
+                len(staged),
+                sum(len(tracks) for _playlist, tracks in staged.values()),
+                perf_counter() - started,
+            )
+        if obsolete:
+            for folder_id in obsolete:
+                del published[folder_id]
+            self._publish_folders(user_id, order, published, {})
+        await self._remove_obsolete_covers(retained_covers | self._published_cover_paths())
+        return failed_count
+
+    def _record_folder_failure(
+        self,
+        folder_id: str,
+        err: Exception,
+        retained_previous: bool,
+        elapsed: float,
+    ) -> None:
+        """Report the failing folder without logging exception values from external sources."""
+        error_type = type(err).__name__
+        self.logger.warning(
+            "Last.fm folder build failed folder=%s error_type=%s action=%s elapsed=%.3fs",
+            folder_id,
+            error_type,
+            "retained_previous" if retained_previous else "omitted",
+            elapsed,
+        )
+        if err.__traceback__ is not None and self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Last.fm folder failure stack folder=%s\n%s",
+                folder_id,
+                "\n".join(
+                    f"{frame.f_code.co_filename}:{line} in {frame.f_code.co_name}"
+                    for frame, line in walk_tb(err.__traceback__)
+                ),
+            )
+        self.mass.tasks.add_task_failure(
+            f"{REFRESH_TASK_ID}_{self.instance_id}", f"{folder_id}: {error_type}"
+        )
+
+    def _publish_folders(
+        self,
+        user_id: str,
+        order: list[str],
+        published: dict[str, RecommendationFolder],
+        staged: dict[str, tuple[Playlist, list[Track]]],
+    ) -> None:
+        """Expose rows and their playable contents together, with no cross-user fallback."""
+        available = (
+            self._resolved_virtual_playlists | staged
+            if self._recommendation_user_id == user_id
+            else staged
+        )
+        folders = [published[folder_id] for folder_id in order if folder_id in published]
+        self._resolved_virtual_playlists = {
+            item.item_id: available[item.item_id]
+            for folder in folders
+            for item in folder.items
+            if isinstance(item, Playlist) and item.item_id in available
+        }
+        self._recommendation_folders = folders
+        self._recommendation_user_id = user_id
+
+    def _published_cover_paths(self) -> set[str]:
+        """Return the images referenced by currently published playlists."""
+        return {
+            image.path
+            for playlist, _tracks in self._resolved_virtual_playlists.values()
+            for image in playlist.metadata.images or ()
+        }
 
     async def _prepare_folder_playlists(
         self,
@@ -622,7 +684,6 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         collections: LastFMCollections,
         discovery: LastFMDiscovery,
         genre_profile: GenreProfile,
-        playlists: dict[str, tuple[Playlist, list[Track]]],
         staged: dict[str, tuple[Playlist, list[Track]]],
     ) -> None:
         """Resolve one folder and stage its virtual playlists for publication."""
@@ -637,11 +698,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
             )
         color_index = 0
         for item in folder.items:
-            if (
-                isinstance(item, Playlist)
-                and item.item_id not in playlists
-                and item.item_id not in staged
-            ):
+            if isinstance(item, Playlist) and item.item_id not in staged:
                 tracks = (
                     prepared_tracks[item.item_id]
                     if item.item_id in prepared_tracks
@@ -656,43 +713,6 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
                     await self._set_playlist_cover(item, tracks, folder.item_id)
                 staged[item.item_id] = (item, tracks)
 
-    @contextmanager
-    def _log_folder_build(
-        self,
-        folder: RecommendationFolder,
-        playlists: dict[str, tuple[Playlist, list[Track]]],
-        staged: dict[str, tuple[Playlist, list[Track]]],
-    ) -> Iterator[None]:
-        """Log a folder's start and its summary only after successful preparation."""
-        started = perf_counter()
-        self.logger.info("Last.fm folder build started folder=%s", folder.item_id)
-        yield
-        playlist_items = [item for item in folder.items if isinstance(item, Playlist)]
-        self.logger.info(
-            "Last.fm folder build completed folder=%s items=%d "
-            "playlists=%d playlist_tracks=%d elapsed=%.3fs",
-            folder.item_id,
-            len(folder.items),
-            len(playlist_items),
-            sum(
-                len((staged if item.item_id in staged else playlists)[item.item_id][1])
-                for item in playlist_items
-            ),
-            perf_counter() - started,
-        )
-
-    def _schedule_refresh_retry(self, delay: float) -> None:
-        """Schedule one delayed retry without bypassing an upstream wait or unloading."""
-        if self._is_unloading:
-            return
-        delay = max(RESOLUTION_RETRY_DELAY, delay)
-        self.mass.call_later(
-            delay,
-            partial(self.mass.tasks.run_task, f"{REFRESH_TASK_ID}_{self.instance_id}"),
-            task_id=f"{REFRESH_TASK_ID}_retry_{self.instance_id}",
-        )
-        self.logger.debug("Last.fm refresh retry scheduled delay=%.0fs", delay)
-
     async def _set_playlist_cover(
         self,
         playlist: Playlist,
@@ -705,7 +725,7 @@ class LastFMRecommendationsEnhancedProvider(PluginProvider):
         """Attach the server cover for a prepared playlist."""
         dark_payload = None
         if folder_id == SEASONAL_PLAYLIST_FOLDER:
-            artist = next((artist for track in tracks for artist in track.artists), None)
+            artist = next((artist for track in tracks for artist in (track.artists or ())), None)
             portrait = await self._read_portrait(artist)
             layout_seed = getrandbits(64)
             payload = await asyncio.to_thread(

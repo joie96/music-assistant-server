@@ -24,6 +24,7 @@ from music_assistant_models.statistics import TopItemResult
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.providers.lastfm_recommendations_enhanced import api_client as client_module
 from music_assistant.providers.lastfm_recommendations_enhanced import (
     recommendations as recommendations_module,
 )
@@ -582,23 +583,28 @@ def test_resolution_cache_identity_includes_local_music_sources(
     assert discovery._resolution_cache_key(candidate, MediaType.TRACK) != local_key
 
 
-@pytest.mark.parametrize("error_type", [RateLimited, ResourceTemporarilyUnavailable])
+@pytest.mark.parametrize("error_type", [RateLimited, ResourceTemporarilyUnavailable, TimeoutError])
 async def test_source_failures_are_not_successful_empty_rows(
-    discovery: LastFMDiscovery, error_type: type[Exception]
+    discovery: LastFMDiscovery, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
 ) -> None:
     """A blocked or incomplete provider search must not masquerade as an empty catalogue."""
     source = Mock(instance_id="stream--1", available=True, is_streaming_provider=True)
     source.supported_features = {ProviderFeature.SEARCH, ProviderFeature.LIBRARY_ARTISTS}
     discovery.provider.mass.music.providers = [source]
+    sleep = AsyncMock()
+    monkeypatch.setattr(client_module, "sleep", sleep)
     discovery.provider.mass.music.get_controller.return_value.search = AsyncMock(
-        side_effect=error_type("private")
+        side_effect=error_type() if error_type is TimeoutError else error_type("private")
     )
     assert not await discovery.resolve_items([LastFMItem("Artist")], MediaType.ARTIST)
-    assert discovery.state.retry_after >= 300
+    assert discovery.state.has_incomplete_searches
     discovery.provider.mass.cache.set.assert_not_awaited()
     retry = LastFMDiscovery(discovery.provider, state=discovery.state)
     assert not await retry.resolve_items([LastFMItem("Other artist")], MediaType.ARTIST)
-    discovery.provider.mass.music.get_controller.return_value.search.assert_awaited_once()
+    assert discovery.provider.mass.music.get_controller.return_value.search.await_count == (
+        3 if error_type is TimeoutError else 1
+    )
+    assert sleep.await_count == (2 if error_type is TimeoutError else 0)
 
 
 async def test_resolution_cache_hit_survives_refresh_without_source_search(
@@ -660,7 +666,7 @@ async def test_loading_music_source_does_not_create_a_confirmed_miss(
     discovery.provider.mass.music.get_controller.return_value.search = AsyncMock(return_value=[])
     assert not await discovery.resolve_items([LastFMItem("Artist")], MediaType.ARTIST)
     discovery.provider.mass.cache.set.assert_not_awaited()
-    assert discovery.state.retry_after >= 300
+    assert discovery.state.has_incomplete_searches
 
 
 async def test_cached_misses_are_not_searched_again_on_next_refresh(
@@ -685,13 +691,13 @@ async def test_cached_misses_are_not_searched_again_on_next_refresh(
     candidates = [LastFMItem(f"Artist {index}") for index in range(50)]
     assert not await discovery.resolve_items(candidates, MediaType.ARTIST)
     assert controller.search.await_count == 50
-    assert discovery.state.retry_after == 0
+    assert not discovery.state.has_incomplete_searches
     second = LastFMDiscovery(discovery.provider)
     assert not await second.resolve_items(candidates, MediaType.ARTIST)
     assert controller.search.await_count == 50
     searched_names = [call.args[0] for call in controller.search.await_args_list]
     assert searched_names == [candidate.name for candidate in candidates]
-    assert second.state.retry_after == 0
+    assert not second.state.has_incomplete_searches
 
 
 def test_resolution_cache_identity_is_private_to_user_and_visible_sources(
@@ -760,7 +766,7 @@ async def test_musicbrainz_outage_and_streaming_miss_remain_retryable(
         [LastFMItem("Artist", mbid="6db0ef84-7cdb-45d4-bb64-6b889ceda8d8")], MediaType.ARTIST
     )
     discovery.provider.mass.cache.set.assert_not_awaited()
-    assert discovery.state.retry_after >= 300
+    assert discovery.state.has_incomplete_searches
 
 
 async def test_musicbrainz_rate_limit_stops_further_external_resolution(
@@ -781,7 +787,7 @@ async def test_musicbrainz_rate_limit_stops_further_external_resolution(
     controller.get_item_by_external_id.assert_awaited_once()
     controller.search.assert_not_awaited()
     discovery.provider.mass.cache.set.assert_not_awaited()
-    assert discovery.state.retry_after == 900
+    assert discovery.state.has_incomplete_searches
 
 
 @pytest.mark.parametrize("cached_count", [25, 50])

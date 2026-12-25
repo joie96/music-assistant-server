@@ -18,10 +18,11 @@ favorites, and listening history are not modified.
 ## Operation
 
 - Recommendations are built 20 seconds after startup and then refreshed in the
-  background every 24 hours. Requests return the last complete result; lists are
-  empty until the first build. Errors leave the previous result intact. Incomplete
-  media lookups are retried no sooner than 5 minutes later. Random selections are
-  made only during a build or refresh, not when you open a list.
+  background every 24 hours. Each row and its playlists become available as soon
+  as that row has finished building. A failed or incomplete row keeps its previous
+  result for the same user, if available, without blocking other rows. Failed
+  rows are tried again at the next regular refresh, not on a separate timer.
+  Random selections are made only during a build or refresh, not when you open a list.
 - Results include only media that can be resolved through visible MA music sources.
   Bounded candidate lists, availability, and filters may leave rows short or empty.
   The provider does not scan catalogs.
@@ -31,7 +32,8 @@ favorites, and listening history are not modified.
   are not distributed evenly across sources.
 - All instances share a limit of 5 Last.fm requests per second. Rate limits trigger
   a shared cooldown of at least 60 seconds. A longer `Retry-After` takes precedence,
-  including on retries.
+  including on retries. A timed-out Last.fm read or a timeout surfaced directly
+  by a music source is retried at most twice, after 1 and 2 seconds.
 - Playlists are dynamic and cannot be edited. They are not saved as permanent MA
   playlists, and their links may become invalid if the profile changes.
 

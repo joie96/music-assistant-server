@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from asyncio import sleep
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
@@ -24,7 +25,7 @@ from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.throttle_retry import ThrottlerManager, parse_retry_after
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from aiohttp import ClientSession
 
@@ -50,6 +51,16 @@ CACHE_NAMESPACE = "lastfm_recommendations_enhanced"
 CACHE_SLOTS = 128
 MAX_CACHE_ENTRY_BYTES = 256 * 1024
 MISSING_ITEM_CACHE_TTL = 3600
+
+
+async def retry_on_timeout[Result](operation: Callable[[], Awaitable[Result]]) -> Result:
+    """Retry a timed-out read at most twice, without retrying rate limits or cancellation."""
+    for delay in (1, 2):
+        try:
+            return await operation()
+        except TimeoutError:
+            await sleep(delay)
+    return await operation()
 
 
 @dataclass(frozen=True)
@@ -197,10 +208,43 @@ class LastFMAPIClient:
                     self.logger.log(VERBOSE_LOG_LEVEL, "Last.fm cache hit method=%s", method)
                     return cached["data"]
         self.logger.log(VERBOSE_LOG_LEVEL, "Last.fm cache miss method=%s", method)
+        data, retry_after, ttl = await self._fetch_response(method, parameters)
+        if retry_non_object and not isinstance(data, dict):
+            self.logger.warning(
+                "Last.fm returned a non-object response method=%s response_type=%s; retrying once",
+                method,
+                type(data).__name__,
+            )
+            return await self._request(
+                method, parameters, use_cache=use_cache, retry_non_object=False
+            )
+
+        validated_data = self._validate_response(data, method, retry_after)
+        if "error" in data:
+            ttl = min(ttl, MISSING_ITEM_CACHE_TTL)
+        if use_cache and self._cache is not None and ttl > 0:
+            entry = {"request": fingerprint, "data": validated_data}
+            if len(orjson.dumps(entry)) <= MAX_CACHE_ENTRY_BYTES:
+                await self._cache.set(slot, entry, expiration=ttl, provider=CACHE_NAMESPACE)
+                self.logger.log(
+                    VERBOSE_LOG_LEVEL, "Last.fm cache stored method=%s ttl=%ds", method, ttl
+                )
+            else:
+                self.logger.log(
+                    VERBOSE_LOG_LEVEL, "Last.fm cache skipped method=%s reason=size_limit", method
+                )
+        return validated_data
+
+    async def _fetch_response(
+        self, method: str, parameters: dict[str, str | int]
+    ) -> tuple[Any, int, int]:
+        """Read JSON through the shared rate gate and return response cache hints."""
         started = perf_counter()
         retry_after = 0
         ttl = ITEM_METHODS[method][2]
-        try:
+
+        async def fetch() -> Any:
+            nonlocal retry_after, ttl
             self._check_cooldown()
             async with self.throttler.acquire():
                 self._check_cooldown()
@@ -214,7 +258,7 @@ class LastFMAPIClient:
                     },
                 ) as response:
                     retry_after = parse_retry_after(response.headers.get("Retry-After"))
-                    ttl = self._cache_ttl(response.headers, ttl)
+                    ttl = self._cache_ttl(response.headers, ITEM_METHODS[method][2])
                     self.logger.log(
                         VERBOSE_LOG_LEVEL,
                         "Last.fm HTTP GET response method=%s status=%s",
@@ -222,7 +266,11 @@ class LastFMAPIClient:
                         response.status,
                     )
                     response.raise_for_status()
-                    data = await response.json()
+                    return await response.json()
+
+        try:
+            data = await retry_on_timeout(fetch)
+            return data, retry_after, ttl
         except ClientResponseError as err:
             self.logger.debug(
                 "Last.fm HTTP GET failed method=%s status=%s elapsed=%.3fs",
@@ -251,33 +299,6 @@ class LastFMAPIClient:
                 method,
                 perf_counter() - started,
             )
-
-        if retry_non_object and not isinstance(data, dict):
-            self.logger.warning(
-                "Last.fm returned a non-object response method=%s response_type=%s; retrying once",
-                method,
-                type(data).__name__,
-            )
-            return await self._request(
-                method, parameters, use_cache=use_cache, retry_non_object=False
-            )
-
-        validated_data = self._validate_response(data, method, retry_after)
-        if "error" in data:
-            ttl = min(ttl, MISSING_ITEM_CACHE_TTL)
-        data = validated_data
-        if use_cache and self._cache is not None and ttl > 0:
-            entry = {"request": fingerprint, "data": data}
-            if len(orjson.dumps(entry)) <= MAX_CACHE_ENTRY_BYTES:
-                await self._cache.set(slot, entry, expiration=ttl, provider=CACHE_NAMESPACE)
-                self.logger.log(
-                    VERBOSE_LOG_LEVEL, "Last.fm cache stored method=%s ttl=%ds", method, ttl
-                )
-            else:
-                self.logger.log(
-                    VERBOSE_LOG_LEVEL, "Last.fm cache skipped method=%s reason=size_limit", method
-                )
-        return data
 
     def _validate_response(self, data: Any, method: str, retry_after: int) -> dict[str, Any]:
         """Validate API envelopes and represent explicitly missing catalogue items as empty lists."""

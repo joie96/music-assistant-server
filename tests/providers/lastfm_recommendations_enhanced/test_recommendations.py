@@ -710,7 +710,6 @@ async def test_refresh_info_logs_only_folder_start_and_completed_summary(
     )
     monkeypatch.setattr(provider, "_set_playlist_cover", AsyncMock())
     monkeypatch.setattr(provider, "_remove_obsolete_covers", AsyncMock())
-    monkeypatch.setattr(provider, "_schedule_refresh_retry", Mock())
 
     async def resolve_tracks(_item_id: str) -> list[Track]:
         assert "Last.fm folder build started folder=global_mood_playlists" in caplog.text
@@ -723,11 +722,7 @@ async def test_refresh_info_logs_only_folder_start_and_completed_summary(
         LastFMCollections, "get_playlist_tracks", AsyncMock(side_effect=resolve_tracks)
     )
     with caplog.at_level(logging.INFO, logger=provider.logger.name):
-        if fails:
-            with pytest.raises(ResourceTemporarilyUnavailable):
-                await provider._refresh_recommendations()
-        else:
-            await provider._refresh_recommendations()
+        await provider._refresh_recommendations()
     messages = [
         record.getMessage().split(" elapsed=")[0]
         for record in caplog.records
@@ -1037,7 +1032,7 @@ async def test_featuring_folder_assigns_cover_indices_in_playlist_order(
     set_cover = AsyncMock()
     monkeypatch.setattr(provider, "_set_playlist_cover", set_cover)
 
-    await provider._prepare_folder_playlists(folder, collections, discovery, GENRE_PROFILE, {}, {})
+    await provider._prepare_folder_playlists(folder, collections, discovery, GENRE_PROFILE, {})
 
     assert set_cover.await_args_list == [
         call(playlist, [], folder_id, color_index=index) for index, playlist in enumerate(playlists)
@@ -1243,8 +1238,7 @@ async def test_cover_write_failure_preserves_previous_published_generation(
     )
     monkeypatch.setattr(LastFMCollections, "get_playlist_tracks", AsyncMock(return_value=[]))
     monkeypatch.setattr(Path, "write_bytes", Mock(side_effect=OSError("disk full")))
-    with pytest.raises(ResourceTemporarilyUnavailable):
-        await provider._refresh_recommendations()
+    await provider._refresh_recommendations()
     assert provider._recommendation_folders is previous_folders
     assert provider._resolved_virtual_playlists is previous_playlists
     assert not list(provider._cover_directory().iterdir())
@@ -1426,11 +1420,13 @@ async def test_refresh_builds_dynamic_genres_from_unmapped_streaming_artist(
 
 
 @pytest.mark.parametrize("same_user", [True, False])
-async def test_invalid_folder_preserves_other_folders_and_only_same_user_fallback(
+@pytest.mark.parametrize("error_type", [InvalidDataError, TimeoutError, TypeError])
+async def test_failed_folder_preserves_other_folders_and_only_same_user_fallback(
     provider: LastFMRecommendationsEnhancedProvider,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     same_user: bool,
+    error_type: type[Exception],
 ) -> None:
     """Publish completed folders and keep partially prepared playlists out of the result."""
     provider.mass.webserver.auth.get_user = AsyncMock(
@@ -1468,10 +1464,19 @@ async def test_invalid_folder_preserves_other_folders_and_only_same_user_fallbac
             side_effect=[UniqueList([first]), UniqueList([staged, broken]), UniqueList([last])]
         ),
     )
+
+    async def playlist_tracks(item_id: str) -> list[Track]:
+        if item_id == broken.item_id:
+            with user_auth_context(Mock(user_id="DEBUG")):
+                assert candidates[0].item_id in {
+                    folder.item_id for folder in await provider.get_recommendations()
+                }
+                assert await provider.get_playlist(first.item_id) == first
+            raise error_type() if error_type is TimeoutError else error_type("private payload")
+        return []
+
     monkeypatch.setattr(
-        LastFMCollections,
-        "get_playlist_tracks",
-        AsyncMock(side_effect=[[], [], InvalidDataError("private payload"), []]),
+        LastFMCollections, "get_playlist_tracks", AsyncMock(side_effect=playlist_tracks)
     )
     monkeypatch.setattr(provider, "_set_playlist_cover", AsyncMock())
     monkeypatch.setattr(provider, "_remove_obsolete_covers", AsyncMock())
@@ -1484,10 +1489,14 @@ async def test_invalid_folder_preserves_other_folders_and_only_same_user_fallbac
         expected_playlists.add(previous_playlist.item_id)
     assert provider._recommendation_folders == expected_folders
     assert set(provider._resolved_virtual_playlists) == expected_playlists
-    assert f"folder={bad_folder_id} error_type=InvalidDataError" in caplog.text
+    assert f"folder={bad_folder_id} error_type={error_type.__name__}" in caplog.text
     assert f"action={'retained_previous' if same_user else 'omitted'}" in caplog.text
     assert "failed_folders=1" in caplog.text
     assert "private payload" not in caplog.text
+    provider.mass.tasks.add_task_failure.assert_called_once_with(
+        f"{REFRESH_TASK_ID}_{provider.instance_id}", f"{bad_folder_id}: {error_type.__name__}"
+    )
+    provider.mass.call_later.assert_not_called()
 
 
 async def test_failed_global_tag_refresh_preserves_previous_generation(
@@ -1620,7 +1629,6 @@ async def test_unload_cancels_startup_and_waits_for_refresh(
     provider.mass.tasks.unregister_scheduled_task_and_wait = AsyncMock(return_value=True)
     await provider.unload(is_removed=True)
     provider.mass.cancel_timer.assert_any_call(f"{REFRESH_TASK_ID}_initial_{provider.instance_id}")
-    provider.mass.cancel_timer.assert_any_call(f"{REFRESH_TASK_ID}_retry_{provider.instance_id}")
     provider.mass.tasks.unregister_scheduled_task_and_wait.assert_awaited_once_with(
         f"{REFRESH_TASK_ID}_{provider.instance_id}", clear_persisted_state=True
     )
@@ -1629,47 +1637,31 @@ async def test_unload_cancels_startup_and_waits_for_refresh(
     provider.mass.statistics.get_top_items.assert_not_awaited()
 
 
-async def test_incomplete_resolution_retries_later_without_publishing(
+async def test_incomplete_resolution_waits_for_next_regular_refresh(
     provider: LastFMRecommendationsEnhancedProvider,
 ) -> None:
-    """Preserve the playable generation and debounce a delayed retry of an incomplete build."""
+    """Defer only the incomplete row without scheduling an extra refresh."""
     provider.mass.webserver.auth.get_user = AsyncMock(
         return_value=Mock(user_id="DEBUG", enabled=True)
     )
     provider.api = Mock(get_items=AsyncMock(return_value=[]))
-    previous_folders = provider._recommendation_folders
-    previous_playlists = provider._resolved_virtual_playlists
+    incomplete, complete = [
+        RecommendationFolder(item_id=folder_id, provider=provider.instance_id, name=folder_id)
+        for folder_id in ("global_top_tracks", "global_top_artists")
+    ]
+    provider._get_recommendation_folders = AsyncMock(return_value=[incomplete, complete])
 
-    async def build(
-        _folder_id: str, *, discovery: LastFMDiscovery, **_kwargs: object
-    ) -> UniqueList:
-        discovery.state.has_incomplete_searches = True
-        discovery.state.retry_after = 900
+    async def build(folder_id: str, *, discovery: LastFMDiscovery, **_kwargs: object) -> UniqueList:
+        if folder_id == incomplete.item_id:
+            discovery.state.has_incomplete_searches = True
         return UniqueList()
 
     provider._build_recommendation_items = AsyncMock(side_effect=build)
     await provider._refresh_recommendations()
-    assert provider._recommendation_folders is previous_folders
-    assert provider._resolved_virtual_playlists is previous_playlists
-    scheduled = provider.mass.call_later.call_args
-    assert scheduled.args[0] == 900
-    assert scheduled.kwargs["task_id"] == f"{REFRESH_TASK_ID}_retry_{provider.instance_id}"
-    scheduled.args[1]()
-    provider.mass.tasks.run_task.assert_called_once_with(
-        f"{REFRESH_TASK_ID}_{provider.instance_id}"
-    )
-
-
-def test_refresh_retry_respects_minimum_delay_and_unload(
-    provider: LastFMRecommendationsEnhancedProvider,
-) -> None:
-    """Never retry in a tight loop or arm a new timer after unload."""
-    provider._schedule_refresh_retry(1)
-    assert provider.mass.call_later.call_args.args[0] == 300
-    provider._is_unloading = True
-    provider.mass.call_later.reset_mock()
-    provider._schedule_refresh_retry(900)
+    assert provider._recommendation_folders == [complete]
+    assert not provider._resolved_virtual_playlists
     provider.mass.call_later.assert_not_called()
+    provider.mass.tasks.run_task.assert_not_called()
 
 
 async def test_cancelled_refresh_does_not_publish_partial_results(

@@ -7,11 +7,13 @@ import hashlib
 import json
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from random import shuffle
 from time import perf_counter
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
+from aiohttp import ClientError
 from music_assistant_models.enums import (
     ExternalID,
     LinkType,
@@ -33,7 +35,7 @@ from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.util import parse_title_and_version
 
-from .api_client import LastFMItem
+from .api_client import LastFMItem, retry_on_timeout
 from .constants import CONF_RECOMMENDATION_USER_ID, FAVORITE_BONUS
 
 if TYPE_CHECKING:
@@ -53,19 +55,17 @@ _SEARCH_SEMAPHORE = asyncio.Semaphore(SEARCH_CONCURRENCY_LIMIT)
 CACHE_CATEGORY_RESOLUTION = 1
 RESOLUTION_CACHE_TTL = 90 * 24 * 60 * 60
 RESOLUTION_MISS_CACHE_TTL = 24 * 60 * 60
-RESOLUTION_RETRY_DELAY = 5 * 60
 
 
 @dataclass
 class ResolutionState:
-    """Share search results, unavailable sources and retry timing within one user refresh."""
+    """Share search results and unavailable sources within one user refresh."""
 
     source_items: dict[MediaType, UniqueList[Artist | Album | Track]] = field(default_factory=dict)
     source_queries: set[tuple[MediaType, str, str]] = field(default_factory=set)
     unavailable_sources: set[str] = field(default_factory=set)
     has_blocked_mbid_lookup: bool = False
     has_incomplete_searches: bool = False
-    retry_after: float = 0
 
 
 @dataclass(frozen=True)
@@ -353,7 +353,6 @@ class LastFMDiscovery:
                         item = await self._resolve_missing(candidate, media_type)
                     except ResourceTemporarilyUnavailable:
                         self.state.has_incomplete_searches = True
-                        self.state.retry_after = max(self.state.retry_after, RESOLUTION_RETRY_DELAY)
                         misses += 1
                         continue
                 cache_key = self._resolution_cache_key(candidate, media_type)
@@ -536,20 +535,19 @@ class LastFMDiscovery:
                     query,
                 )
                 try:
-                    results = await controller.search(
-                        query, source.instance_id, limit=SOURCE_SEARCH_RESULT_LIMIT
+                    results = await retry_on_timeout(
+                        partial(
+                            controller.search,
+                            query,
+                            source.instance_id,
+                            limit=SOURCE_SEARCH_RESULT_LIMIT,
+                        )
                     )
-                except MusicAssistantError as error:
+                except (MusicAssistantError, TimeoutError, ClientError) as error:
                     failed = True
                     self.state.unavailable_sources.add(source.instance_id)
                     if isinstance(error, RateLimited):
                         self.state.has_blocked_mbid_lookup = True
-                    self.state.retry_after = max(
-                        self.state.retry_after,
-                        error.backoff_time
-                        if isinstance(error, RateLimited)
-                        else RESOLUTION_RETRY_DELAY,
-                    )
                     self.provider.logger.debug(
                         "Last.fm source resolution failed media_type=%s error_type=%s",
                         media_type.value,
@@ -610,12 +608,12 @@ class LastFMDiscovery:
         controller = self.provider.mass.music.get_controller(media_type)
         try:
             async with _SEARCH_SEMAPHORE:
-                linked_item = await controller.get_item_by_external_id(
-                    candidate.mbid, external_id_type
+                linked_item = await retry_on_timeout(
+                    partial(controller.get_item_by_external_id, candidate.mbid, external_id_type)
                 )
         except MediaNotFoundError:
             return None, False
-        except MusicAssistantError as error:
+        except (MusicAssistantError, TimeoutError, ClientError) as error:
             self.provider.logger.debug(
                 "Last.fm MusicBrainz resolution failed media_type=%s error_type=%s",
                 media_type.value,
@@ -628,7 +626,6 @@ class LastFMDiscovery:
                     for source in self.provider.mass.music.providers
                     if source.is_streaming_provider
                 )
-                self.state.retry_after = max(self.state.retry_after, error.backoff_time)
             return None, True
         if (
             isinstance(linked_item, Artist | Album | Track)
